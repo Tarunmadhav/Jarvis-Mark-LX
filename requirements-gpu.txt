@@ -1,0 +1,3 @@
+# Optional: lets faster-whisper use an NVIDIA GPU. Free to download, NOT open source (NVIDIA EULA).
+nvidia-cublas-cu12
+nvidia-cudnn-cu12==9.*

@@ -1,0 +1,338 @@
+"""System agent, part 2: apps, windows, clipboard, keyboard/mouse, volume, radios, power."""
+import asyncio
+import ctypes
+import difflib
+import json
+import os
+import re
+import time
+from urllib.parse import quote
+
+import psutil
+import win32api
+import win32clipboard
+import win32con
+import win32gui
+import win32process
+
+from ..bus import Agent, ActionError, Tier, action
+from .files import FileActions
+
+ALIASES = {"calc": "calculator", "explorer": "file explorer", "files": "file explorer", "chrome": "google chrome",
+           "edge": "microsoft edge", "vscode": "visual studio code", "vs code": "visual studio code",
+           "terminal": "terminal", "settings": "settings", "paint": "paint", "word": "word"}
+
+
+def cloaked(hwnd: int) -> bool:
+    """Store apps leave invisible "visible" windows behind after closing; DWM marks them cloaked.
+    (Windows on other virtual desktops are cloaked too, so they are not listed either.)"""
+    value = ctypes.c_int(0)
+    ctypes.windll.dwmapi.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(value), ctypes.sizeof(value))
+    return bool(value.value)
+
+
+def windows() -> list[tuple[int, str, str]]:
+    found = []
+
+    def visit(hwnd, _):
+        title = win32gui.GetWindowText(hwnd)
+        if title and win32gui.IsWindowVisible(hwnd) and title != "Program Manager" and not cloaked(hwnd):
+            try:
+                proc = psutil.Process(win32process.GetWindowThreadProcessId(hwnd)[1]).name()
+            except psutil.Error:
+                proc = ""
+            found.append((hwnd, title, proc))
+        return True
+
+    win32gui.EnumWindows(visit, None)
+    return found
+
+
+def find_windows(name: str) -> list[tuple[int, str, str]]:
+    n = ALIASES.get(name.lower().strip(), name.lower().strip())
+    short = name.lower().strip().replace(" ", "")
+    return [w for w in windows() if n in w[1].lower() or short in w[2].lower().replace(".exe", "")]
+
+
+def focus(hwnd: int) -> None:
+    if win32gui.IsIconic(hwnd):
+        win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+    if win32gui.GetForegroundWindow() == hwnd:
+        return  # a stray Alt tap would open the window's menu and eat the next key
+    win32api.keybd_event(win32con.VK_MENU, 0, 0, 0)  # lifts Windows' foreground lock
+    try:
+        win32gui.SetForegroundWindow(hwnd)
+    finally:
+        win32api.keybd_event(win32con.VK_MENU, 0, win32con.KEYEVENTF_KEYUP, 0)
+
+
+def best_app(name: str, apps: dict[str, str]) -> str | None:
+    """Pick a Start menu entry: exact, then prefix, whole word, then close spelling."""
+    n = name.lower().strip()
+    n = ALIASES.get(n, n)
+    lower = {k.lower(): k for k in apps}
+    if n in lower:
+        return lower[n]
+    for test in (lambda k: k.startswith(n), lambda k: re.search(rf"\b{re.escape(n)}\b", k)):
+        hits = sorted((k for k in lower if test(k) and "uninstall" not in k), key=len)
+        if hits:
+            return lower[hits[0]]
+    close = difflib.get_close_matches(n, lower, n=1, cutoff=0.8)
+    return lower[close[0]] if close else None
+
+
+class SystemAgent(FileActions, Agent):
+    name = "system"
+
+    def __init__(self, bus, llm=None):
+        super().__init__(bus)
+        self.llm = llm
+        self._apps: dict[str, str] = {}
+
+    def apps(self) -> dict[str, str]:
+        if not self._apps:
+            raw = self.bus.guard.powershell("Get-StartApps | ConvertTo-Json -Compress")
+            entries = json.loads(raw)
+            # uninstallers stay out: "open X" must never be able to start removing X
+            self._apps = {e["Name"]: e["AppID"] for e in (entries if isinstance(entries, list) else [entries])
+                          if "uninstall" not in e["Name"].lower()}
+        return self._apps
+
+    # -- apps and windows ------------------------------------------------------------
+    @action(Tier.MODIFY, "Open an installed application by name", name="str:application name, e.g. notepad")
+    def app_launch(self, name):
+        match = best_app(name, self.apps())
+        if not match:
+            raise ActionError(f"I couldn't find an app called '{name}' on this PC")
+        os.startfile(f"shell:AppsFolder\\{self.apps()[match]}")
+        return f"Sure, I've opened {match}."
+
+    @action(Tier.MODIFY, "Close an application's windows (it may ask to save)", name="str:app or window name")
+    def app_close(self, name):
+        hits = [w for w in find_windows(name) if "jarvis" not in w[1].lower()]
+        if not hits:
+            raise ActionError(f"I can't see an open window called '{name}'")
+        for hwnd, _, _ in hits:
+            win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+        return "Okay, I've asked " + " and ".join(title for _, title, _ in hits[:5]) + " to close."
+
+    @action(Tier.READ, "List open windows", untrusted=True)
+    def window_list(self):
+        return "\n".join(f"{title}  [{proc}]" for _, title, proc in windows()) or "No open windows."
+
+    def _window(self, name):
+        hits = find_windows(name)
+        if not hits:
+            raise ActionError(f"I can't see an open window called '{name}'")
+        return hits[0]
+
+    @action(Tier.MODIFY, "Bring a window to the front", name="str:part of the window title or app name")
+    def window_focus(self, name):
+        hwnd, title, _ = self._window(name)
+        focus(hwnd)
+        return f"Focused {title}"
+
+    @action(Tier.MODIFY, "Minimise, maximise, restore or move/resize a window", name="str:window title or app name",
+            operation="str:minimize, maximize, restore or move", x="int?:left", y="int?:top",
+            width="int?:width", height="int?:height")
+    def window_arrange(self, name, operation, x=None, y=None, width=None, height=None):
+        hwnd, title, _ = self._window(name)
+        show = {"minimize": win32con.SW_MINIMIZE, "maximize": win32con.SW_MAXIMIZE, "restore": win32con.SW_RESTORE}
+        if operation in show:
+            win32gui.ShowWindow(hwnd, show[operation])
+        elif operation in ("move", "resize"):
+            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+            left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+            win32gui.MoveWindow(hwnd, left if x is None else x, top if y is None else y,
+                                right - left if width is None else max(200, width),
+                                bottom - top if height is None else max(150, height), True)
+        else:
+            raise ValueError("operation must be minimize, maximize, restore or move")
+        return f"{operation}: {title}"
+
+    # -- clipboard -------------------------------------------------------------------
+    @staticmethod
+    def _clipboard(write: str | None = None) -> str:
+        for attempt in range(5):
+            try:
+                win32clipboard.OpenClipboard()
+                break
+            except Exception:
+                if attempt == 4:
+                    raise
+                time.sleep(0.05)
+        try:
+            if write is None:
+                if not win32clipboard.IsClipboardFormatAvailable(win32con.CF_UNICODETEXT):
+                    return ""
+                return win32clipboard.GetClipboardData(win32con.CF_UNICODETEXT)
+            win32clipboard.EmptyClipboard()
+            win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, write)
+            return write
+        finally:
+            win32clipboard.CloseClipboard()
+
+    @action(Tier.READ, "Read the text on the clipboard", untrusted=True)
+    def clipboard_read(self):
+        return self._clipboard()[:8000] or "The clipboard holds no text."
+
+    @action(Tier.MODIFY, "Put text on the clipboard", text="str:text to copy")
+    def clipboard_write(self, text):
+        self._clipboard(text)
+        return f"Copied {len(text)} characters to the clipboard."
+
+    # -- keyboard and mouse ------------------------------------------------------------
+    def _gui(self):
+        import pyautogui
+        pyautogui.FAILSAFE = True  # slam the mouse into a corner to abort
+        return pyautogui
+
+    def _target(self, name) -> str:
+        """Focus the window input should go to. JARVIS's own window is off limits (it holds Approve)."""
+        hwnd, title, _ = self._window(name)
+        if "jarvis" in title.lower():
+            raise ActionError("JARVIS will not send input to its own window")
+        focus(hwnd)
+        time.sleep(0.25)
+        if win32gui.GetForegroundWindow() != hwnd:
+            raise ActionError(f"could not bring '{title}' to the front, so nothing was sent")
+        return title
+
+    @action(Tier.MODIFY, "Type text into a window", window="str:title of the window to type into",
+            text="str:text to type", press_enter="bool?:press Enter afterwards")
+    def input_type(self, window, text, press_enter=False):
+        gui, title = self._gui(), self._target(window)
+        hwnd = win32gui.GetForegroundWindow()
+        if text.isascii():
+            for i in range(0, len(text), 8):
+                self.bus.guard.check_halted()
+                if win32gui.GetForegroundWindow() != hwnd:
+                    raise ActionError("the window lost focus, typing stopped")
+                gui.write(text[i:i + 8], interval=0.005)
+        else:
+            previous = self._clipboard()
+            self._clipboard(text)
+            gui.hotkey("ctrl", "v")
+            time.sleep(0.2)
+            self._clipboard(previous)
+        if press_enter:
+            self.bus.guard.check_halted()
+            gui.press("enter")
+        return f"Typed {len(text)} characters into {title}"
+
+    @action(Tier.MODIFY, "Press a key combination in a window", window="str:window title",
+            keys="str:e.g. ctrl+s or enter")
+    def input_hotkey(self, window, keys):
+        gui, title = self._gui(), self._target(window)
+        parts = [k.strip().lower() for k in keys.split("+")]
+        if any(k not in gui.KEYBOARD_KEYS for k in parts):
+            raise ValueError(f"unknown key in '{keys}'")
+        self.bus.guard.check_halted()
+        gui.hotkey(*parts)
+        return f"Pressed {keys} in {title}"
+
+    @action(Tier.MODIFY, "Click or scroll at screen coordinates in a window", window="str:window title",
+            x="int:screen x", y="int:screen y", button="str?:left or right", clicks="int?:1 or 2",
+            scroll="int?:scroll amount instead of a click")
+    def input_mouse(self, window, x, y, button="left", clicks=1, scroll=0):
+        gui, title = self._gui(), self._target(window)
+        self.bus.guard.check_halted()
+        if scroll:
+            gui.scroll(scroll, x=x, y=y)
+            return f"Scrolled {scroll} in {title}"
+        hit = win32gui.GetAncestor(win32gui.WindowFromPoint((x, y)), win32con.GA_ROOT)
+        if "jarvis" in win32gui.GetWindowText(hit).lower():
+            raise ActionError("JARVIS will not click its own window")
+        gui.click(x=x, y=y, button="right" if button == "right" else "left", clicks=2 if clicks == 2 else 1)
+        return f"Clicked ({x}, {y}) in {title}"
+
+    # -- settings, sound, display, radios, power --------------------------------------
+    def _volume(self):
+        import comtypes
+        comtypes.CoInitialize()
+        from pycaw.pycaw import AudioUtilities
+        return AudioUtilities.GetSpeakers().EndpointVolume
+
+    @action(Tier.READ, "Get the speaker volume")
+    def volume_get(self):
+        v = self._volume()
+        return f"Volume {round(v.GetMasterVolumeLevelScalar() * 100)}%" + (" (muted)" if v.GetMute() else "")
+
+    @action(Tier.MODIFY, "Set the speaker volume or mute", level="int?:0-100", mute="bool?:true to mute")
+    def volume_set(self, level=None, mute=None):
+        v = self._volume()
+        if level is not None:
+            v.SetMasterVolumeLevelScalar(max(0, min(100, level)) / 100, None)
+        if mute is not None:
+            v.SetMute(int(mute), None)
+        return f"Volume is at {round(v.GetMasterVolumeLevelScalar() * 100)}%" + (", and muted." if v.GetMute() else ".")
+
+    @action(Tier.MODIFY, "Set the built-in screen brightness", level="int:0-100")
+    def brightness_set(self, level):
+        level = max(0, min(100, level))
+        self.bus.guard.powershell(
+            "$m = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods -ErrorAction Stop;"
+            "Invoke-CimMethod -InputObject $m -MethodName WmiSetBrightness "
+            "-Arguments @{Timeout=1;Brightness=[byte]$env:JV_LEVEL} | Out-Null", env={"JV_LEVEL": str(level)})
+        return f"Brightness {level}%"
+
+    async def _radios(self):
+        from winrt.windows.devices.radios import Radio
+        await Radio.request_access_async()
+        return await Radio.get_radios_async()
+
+    @action(Tier.READ, "Show whether Wi-Fi and Bluetooth are on")
+    async def radio_status(self):
+        return ", ".join(f"{r.name}: {r.state.name.lower()}" for r in await self._radios()) or "No radios found."
+
+    @action(Tier.DESTRUCTIVE, "Turn Wi-Fi or Bluetooth on or off (network change)", kind="str:wifi or bluetooth",
+            state="str:on or off")
+    async def radio_set(self, kind, state):
+        from winrt.windows.devices.radios import RadioKind, RadioState
+        kinds = {"wifi": RadioKind.WI_FI, "wi-fi": RadioKind.WI_FI, "bluetooth": RadioKind.BLUETOOTH}
+        if kind.lower() not in kinds or state.lower() not in ("on", "off"):
+            raise ValueError("kind is wifi or bluetooth, state is on or off")
+        radios = [r for r in await self._radios() if r.kind == kinds[kind.lower()]]
+        if not radios:
+            raise ActionError(f"no {kind} radio found")
+        for r in radios:
+            await r.set_state_async(RadioState.ON if state.lower() == "on" else RadioState.OFF)
+        return f"{kind} turned {state.lower()}"
+
+    @action(Tier.MODIFY, "Lock the screen")
+    def lock_screen(self):
+        if not ctypes.windll.user32.LockWorkStation():
+            raise ActionError("Windows refused to lock")
+        return "Done, your screen is locked."
+
+    @action(Tier.MODIFY, "Put the computer to sleep")
+    async def sleep_computer(self):
+        async def later():  # give the reply time to be spoken
+            await asyncio.sleep(4)
+            self.bus.guard.check_halted()
+            ctypes.windll.powrprof.SetSuspendState(False, False, False)
+
+        self.bus.spawn(later())
+        return "Sleeping in a few seconds."
+
+    @action(Tier.DESTRUCTIVE, "Shut down or restart the computer, or cancel a pending one",
+            mode="str:shutdown, restart or cancel")
+    def power_shutdown(self, mode):
+        flags = {"shutdown": ["/s", "/t", "30"], "restart": ["/r", "/t", "30"], "cancel": ["/a"]}
+        if mode not in flags:
+            raise ValueError("mode must be shutdown, restart or cancel")
+        self.bus.guard.run_proc(["shutdown", *flags[mode]])
+        return "Okay, I've cancelled it." if mode == "cancel" else f"{mode} in 30 seconds. Say 'cancel shutdown' to stop it."
+
+    @action(Tier.MODIFY, "Open a Windows Settings page", page="str?:e.g. display, sound, network, bluetooth")
+    def open_settings(self, page=""):
+        if not re.fullmatch(r"[a-zA-Z-]*", page):
+            raise ValueError("invalid settings page")
+        os.startfile(f"ms-settings:{page}")
+        return f"Opened {page or 'Windows'} settings."
+
+    @action(Tier.MODIFY, "Open an email draft in the default mail app (does not send)", to="str:recipient",
+            subject="str?:subject", body="str?:message")
+    def mail_compose(self, to, subject="", body=""):
+        os.startfile(f"mailto:{quote(to, safe='@,.+-_')}?subject={quote(subject)}&body={quote(body[:1500])}")
+        return f"Draft to {to} opened in your mail app."
