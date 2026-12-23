@@ -59,7 +59,6 @@ class AutomationAgent(Agent):
             results = []
             for step in json.loads(task["steps"]):
                 self.bus.guard.check_halted()
-                self.bus.publish("task", {"text": f"{task['name']}: {step}"}, self.name)
                 results.append(await self.runner(step))
             summary = f"Routine '{task['name']}' finished: " + " | ".join(results)
             self.bus.publish("alert", {"level": "info", "title": "Routine finished", "message": summary[:300]}, self.name)

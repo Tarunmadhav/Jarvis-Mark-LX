@@ -1,13 +1,17 @@
 """Research agents: web search, page reading, weather."""
 import ipaddress
 import socket
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
 import httpx
 
 from ..bus import Agent, ActionError, Tier, action
-from ..config import get_secret
+from ..config import get_secret, trusted
 
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) assistant/1.0"}
 
@@ -50,15 +54,28 @@ def check_public(url: str) -> None:
             raise ActionError(f"{parts.hostname} is a private or local address")
 
 
-def duckduckgo(query: str, count: int) -> list[dict]:
+def free_search(query: str, count: int) -> list[dict]:
+    """Free sources each come back empty or slow now and then, so ask them together and take the first good answer."""
     from ddgs import DDGS
-    return [{"title": r.get("title", ""), "url": r.get("href", ""), "snippet": r.get("body", "")}
-            for r in DDGS(timeout=10).text(query, max_results=count)]
+
+    def ask(source):
+        found = DDGS(timeout=10).text(query, max_results=count, backend=source)
+        # some sources give links that only work on their own page
+        return [{"title": r.get("title", ""), "url": r["href"], "snippet": r.get("body", "")} for r in found if r.get("href", "").startswith("http")]
+
+    pool = ThreadPoolExecutor(3)
+    try:
+        for job in as_completed([pool.submit(ask, source) for source in ("yahoo", "bing", "auto")]):
+            if not job.exception() and job.result():
+                return job.result()
+        return []
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 def brave(query: str, count: int, key: str) -> list[dict]:
     r = httpx.get("https://api.search.brave.com/res/v1/web/search", params={"q": query, "count": count},
-                  headers={"X-Subscription-Token": key, "Accept": "application/json"}, timeout=10)
+                  headers={"X-Subscription-Token": key, "Accept": "application/json"}, timeout=10, verify=trusted())
     r.raise_for_status()
     return [{"title": x["title"], "url": x["url"], "snippet": x.get("description", "")}
             for x in r.json().get("web", {}).get("results", [])]
@@ -72,15 +89,16 @@ def show(results: list[dict], ctx) -> str:
 
 class ResearchAgent(Agent):
     name = "research"
+    _places, _finding, _found_at = {}, threading.Lock(), 0.0  # where each city is, so that each is looked up once
 
     @action(Tier.READ, "Search the web", untrusted=True, query="str:search terms", count="int?:number of results")
     def web_search(self, query, count=5, ctx=None):
         key, count = get_secret("BRAVE_API_KEY"), max(1, min(count, 10))
-        return show(brave(query, count, key) if key else duckduckgo(query, count), ctx)
+        return show(brave(query, count, key) if key else free_search(query, count), ctx)
 
     @action(Tier.READ, "Read the text of a web page", untrusted=True, egress=True, timeout=40, url="str:full address")
     def web_read(self, url):
-        with httpx.Client(headers=UA, timeout=15, follow_redirects=False) as http:
+        with httpx.Client(headers=UA, timeout=15, follow_redirects=False, verify=trusted()) as http:
             for _ in range(5):
                 check_public(url)
                 with http.stream("GET", url) as r:
@@ -100,15 +118,16 @@ class ResearchAgent(Agent):
                     return (html_to_text(text) if "html" in kind else text)[:8000]
         raise ActionError("too many redirects")
 
-    @action(Tier.READ, "Current weather for a city (needs an OpenWeatherMap key)", city="str?:city name")
-    def weather(self, city=""):
+    @action(Tier.READ, "Get the weather for a city or region: now, today and each day of the coming week", city="str?:its name; leave out for the user's own city",
+            today_only="bool?:leave out the coming days")
+    def weather(self, city="", today_only=False):
         key, city = get_secret("OPENWEATHER_API_KEY"), city or self.cfg["city"]
-        if not key:
-            raise ActionError("weather is off: no OpenWeatherMap key. Add it in Settings or run setup.")
         if not city:
-            raise ValueError("which city? Set a default city in Settings")
+            return "For which city? You can also set your own in Settings, under General."
+        if not key or not today_only:
+            return self._forecast(city, 2 if today_only else 8)
         r = httpx.get("https://api.openweathermap.org/data/2.5/weather",
-                      params={"q": city, "units": "metric", "appid": key}, timeout=10)
+                      params={"q": city, "units": "metric", "appid": key}, timeout=10, verify=trusted())
         if r.status_code == 404:
             raise ActionError(f"unknown city '{city}'")
         if r.status_code != 200:
@@ -117,6 +136,43 @@ class ResearchAgent(Agent):
         return (f"{d['name']}: {d['weather'][0]['description']}, {d['main']['temp']:.0f}°C, feels like "
                 f"{d['main']['feels_like']:.0f}°C, humidity {d['main']['humidity']}%, wind {d['wind']['speed']} m/s")
 
+    def _forecast(self, city, days):
+        """Open-Meteo and OpenStreetMap: free and without a key, for personal use."""
+        def get(url, **params):
+            r = httpx.get(url, params=params, timeout=10, verify=trusted(), headers={"User-Agent": "desktop-assistant/1.0"})
+            if r.status_code != 200:
+                raise ActionError(f"weather service returned {r.status_code}")
+            return r.json()
+        with self._finding:
+            if city.lower() not in self._places:
+                time.sleep(max(0, self._found_at + 1 - time.monotonic()))  # they allow one search a second
+                self._found_at = time.monotonic()
+                found = get("https://nominatim.openstreetmap.org/search", q=city, format="jsonv2", limit=1, **{"accept-language": "en"})
+                if not found:
+                    raise ActionError(f"unknown city '{city}'")
+                parts = found[0]["display_name"].split(", ")
+                self._places[city.lower()] = ", ".join(dict.fromkeys((parts[0], parts[-1]))), found[0]["lat"], found[0]["lon"]
+            place, lat, lon = self._places[city.lower()]
+        d = get("https://api.open-meteo.com/v1/forecast", latitude=lat, longitude=lon, timezone="auto", forecast_days=days,
+                current="temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code",
+                daily="weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max")
+        now, day = d["current"], d["daily"]
+        lines = [f"{place} now: {sky(now['weather_code'])}, {now['temperature_2m']:.0f}°C, feels like {now['apparent_temperature']:.0f}°C, "
+                 f"humidity {now['relative_humidity_2m']}%, wind {now['wind_speed_10m']:.0f} km/h."]
+        for i, date in enumerate(day["time"]):
+            name = ("Today", "Tomorrow")[i] if i < 2 else f"{datetime.fromisoformat(date):%A}"
+            lines.append(f"{name}: {sky(day['weather_code'][i])}, {day['temperature_2m_min'][i]:.0f} to {day['temperature_2m_max'][i]:.0f}°C, "
+                         f"chance of rain {day['precipitation_probability_max'][i] or 0}%.")
+        return " ".join(lines)
+
+
+def sky(code: int) -> str:
+    """The weather codes of the World Meteorological Organization, in words."""
+    return next(words for top, words in SKY if code <= top)
+
+
+SKY = ((0, "clear"), (2, "partly cloudy"), (3, "cloudy"), (48, "fog"), (57, "drizzle"), (67, "rain"), (77, "snow"), (82, "rain showers"), (86, "snow showers"), (99, "thunderstorms"))
+
 
 class BackupSearchAgent(Agent):
     """Second provider of web_search: the bus reassigns here when the primary keeps failing."""
@@ -124,4 +180,4 @@ class BackupSearchAgent(Agent):
 
     @action(Tier.READ, "Search the web", untrusted=True, query="str:search terms", count="int?:number of results")
     def web_search(self, query, count=5, ctx=None):
-        return show(duckduckgo(query, max(1, min(count, 10))), ctx)
+        return show(free_search(query, max(1, min(count, 10))), ctx)

@@ -1,9 +1,11 @@
 .env
 data/
 .venv/
+.venv-voice/
 .cache/
 ui/node_modules/
 ui/dist/
 __pycache__/
 *.pyc
 .ruff_cache/
+.claude/

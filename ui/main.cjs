@@ -14,6 +14,7 @@ function backendUrl() {
   return `http://127.0.0.1:${port}/#token=${token}`
 }
 
+app.commandLine.appendSwitch('force_high_performance_gpu') // laptops start on the slower chip otherwise
 if (!app.requestSingleInstanceLock()) app.quit()
 
 app.whenReady().then(() => {
@@ -28,7 +29,7 @@ app.whenReady().then(() => {
     backgroundColor: '#02060c',
     autoHideMenuBar: true,
     title: 'JARVIS HUD',
-    webPreferences: { contextIsolation: true, sandbox: true, nodeIntegration: false, backgroundThrottling: false },
+    webPreferences: { contextIsolation: true, sandbox: true, nodeIntegration: false },
   })
   win.webContents.setWindowOpenHandler(({ url: target }) => {
     if (target.startsWith('https://')) shell.openExternal(target)

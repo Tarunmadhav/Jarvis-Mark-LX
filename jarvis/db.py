@@ -43,4 +43,5 @@ class DB:
             return self.conn.execute(f"INSERT INTO {table}({cols}) VALUES({marks})", tuple(row.values())).lastrowid
 
     def close(self) -> None:
-        self.conn.close()
+        with self.lock:  # closing under a running statement crashes the whole process
+            self.conn.close()

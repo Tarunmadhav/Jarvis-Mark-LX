@@ -1,12 +1,19 @@
 """Long-term memory: SQLite rows with sentence-transformer embeddings, searched with sqlite-vec."""
 import asyncio
+import json
+import os
 import re
+import stat
 import time
+import winreg
 
 import numpy as np
+import psutil
 
 from ..bus import Agent, ActionError, Tier, action
 from ..config import IMPORT_LOCK, redact
+from ..plain import to_you
+from .files import known_folder
 
 TYPES = ("fact", "preference", "project", "person", "recurring", "action", "summary")
 
@@ -26,6 +33,65 @@ def classify(text: str) -> str:
 
 def when(ts: float) -> str:
     return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
+
+
+MAP = "the map of this PC"
+PROJECT = {".git", "package.json", "pyproject.toml", "requirements.txt", "Cargo.toml", "go.mod", "pom.xml", "build.gradle"}
+
+
+def in_pieces(start: str, names: list[str], size: int = 600) -> list[str]:
+    """Several short memories rather than one long one: they are found more precisely, and make for quicker answers."""
+    out, line = [], ""
+    for name in names:
+        if line and len(line) + len(name) > size:
+            out.append(start + line + ".")
+            line = ""
+        line += (", " if line else "") + name
+    return out + ([start + line + "."] if line else [])
+
+
+def subfolders(path: str) -> list[str]:
+    try:
+        with os.scandir(path) as it:
+            return sorted((e.name for e in it if e.is_dir(follow_symlinks=False) and e.name[0] not in ".$"
+                           and not e.stat(follow_symlinks=False).st_file_attributes & (stat.FILE_ATTRIBUTE_HIDDEN | stat.FILE_ATTRIBUTE_SYSTEM)), key=str.lower)
+    except OSError:
+        return []
+
+
+def installed_programs() -> list[str]:
+    names, where = set(), r"Software\Microsoft\Windows\CurrentVersion\Uninstall"
+    for hive, view in ((winreg.HKEY_LOCAL_MACHINE, winreg.KEY_WOW64_64KEY), (winreg.HKEY_LOCAL_MACHINE, winreg.KEY_WOW64_32KEY), (winreg.HKEY_CURRENT_USER, 0)):
+        try:
+            with winreg.OpenKey(hive, where, 0, winreg.KEY_READ | view) as root:
+                for i in range(winreg.QueryInfoKey(root)[0]):
+                    with winreg.OpenKey(root, winreg.EnumKey(root, i)) as key:
+                        values = {n: v for n, v, _ in (winreg.EnumValue(key, j) for j in range(winreg.QueryInfoKey(key)[1]))}
+                    if (name := str(values.get("DisplayName", "")).strip()) and not values.get("SystemComponent") and not values.get("ParentKeyName"):
+                        names.add(name)
+        except OSError:
+            continue
+    return sorted(names, key=str.lower)
+
+
+def find_projects(roots: list[str], seconds: float = 8) -> list[str]:
+    """Folders that hold a code project, up to four levels down. Folders inside a project are not looked into."""
+    found, level, end = [], list(dict.fromkeys(roots)), time.monotonic() + seconds
+    for _ in range(4):
+        below = []
+        for path in level:
+            if time.monotonic() > end:
+                return found
+            try:
+                here = set(os.listdir(path))
+            except OSError:
+                continue
+            if here & PROJECT and path not in roots:
+                found.append(path)
+            else:
+                below += [os.path.join(path, n) for n in subfolders(path) if n.lower() not in ("appdata", "node_modules", "windows", "program files", "program files (x86)")]
+        level = below
+    return found
 
 
 class MemoryAgent(Agent):
@@ -109,8 +175,35 @@ class MemoryAgent(Agent):
         source = source or ("outside content, confirmed by you" if tainted else
                             f"you, by {ctx.source}" if ctx else "you")
         rid = self.store(text, type, source)
-        row = self.db.query("SELECT type, text, source, ts FROM memories WHERE id=?", (rid,))[0]
-        return f"Got it, I'll remember that: {row['text']} (saved {when(row['ts'])}, from {row['source']})"
+        kept = to_you(self.db.query("SELECT text FROM memories WHERE id=?", (rid,))[0]["text"]).rstrip(".")
+        return f"Noted. {kept[:1].upper() + kept[1:]}."
+
+    @action(Tier.MODIFY, "Map this PC into long-term memory: hardware, drives, folders, installed programs and projects", timeout=90)
+    def pc_map(self):
+        facts, gb = [], 2**30
+        try:
+            box = json.loads(self.bus.guard.powershell(
+                "$c=Get-CimInstance Win32_ComputerSystem;$o=Get-CimInstance Win32_OperatingSystem;[pscustomobject]@{pc=\"$($c.Manufacturer) $($c.Model)\";"
+                "cpu=(Get-CimInstance Win32_Processor|Select-Object -First 1).Name;gpu=((Get-CimInstance Win32_VideoController).Name -join ' and ');"
+                "ram=[math]::Round($c.TotalPhysicalMemory/1GB);os=$o.Caption}|ConvertTo-Json -Compress"))
+            facts.append(f"This PC is a {box['pc']} with {box['os']}, an {box['cpu'].strip()} processor, {box['ram']} GB of memory and {box['gpu']} graphics.")
+        except (RuntimeError, TimeoutError, ValueError, KeyError):
+            pass  # the rest of the map is still worth having
+        drives = [d.mountpoint for d in psutil.disk_partitions() if "fixed" in d.opts]
+        facts.append("Drives on this PC: " + "; ".join(f"{d[0]} drive, {(u := psutil.disk_usage(d)).total / gb:.0f} GB with {u.free / gb:.0f} GB free" for d in drives) + ".")
+        places = [os.path.expanduser("~"), *(known_folder(f) for f in ("Desktop", "Documents", "Downloads")), *(d for d in drives if d[0].upper() != os.environ.get("SystemDrive", "C:")[0])]
+        for place in dict.fromkeys(places):
+            if names := subfolders(place):
+                facts += in_pieces(f"Folders in {place}: ", names[:120])
+        programs = installed_programs()
+        facts += in_pieces("Programs installed on this PC: ", programs)
+        projects = find_projects([places[0], *(d for d in drives if d in places)])
+        facts += in_pieces("Code projects on this PC: ", projects)
+        self.db.query("DELETE FROM memories WHERE source=?", (MAP,))  # the old map
+        for fact in facts:
+            self.store(fact, "fact", MAP)
+        return (f"Done, your PC is mapped. I found {len(drives)} drive{'s' * (len(drives) != 1)}, {len(programs)} programs and "
+                f"{len(projects)} project{'s' * (len(projects) != 1)}. It's all in my memory now, so just ask.")
 
     @action(Tier.READ, "Look up what is stored in long-term memory", query="str:topic, or 'me' for everything about the user",
             limit="int?:max results")

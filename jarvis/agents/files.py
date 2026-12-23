@@ -1,18 +1,23 @@
 """System agent, part 1: files, documents, processes, services, registry, Task Scheduler, PowerShell."""
 import csv
 import fnmatch
+import heapq
 import io
 import os
 import re
+import stat
 import time
 import winreg
 import zipfile
+from collections import Counter
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from xml.etree import ElementTree
 
 import psutil
 
 from ..bus import ActionError, Tier, action
-from ..guard import EXEC_EXT, norm_path, read_risk, write_risk
+from ..guard import EXEC_EXT, PROGRAM, is_protected, norm_path, write_risk
+from .monitor import processes
 
 FOLDERS = {"desktop": "Desktop", "documents": "Documents", "downloads": "Downloads",
            "pictures": "Pictures", "music": "Music", "videos": "Videos"}
@@ -36,10 +41,17 @@ def known_folder(name: str) -> str:
 def resolve(path: str) -> str:
     """One resolver for both the permission check and the action, so they see the same file."""
     text = os.path.expandvars(str(path).strip().strip("\"'")).replace("/", "\\")
+    if m := re.fullmatch(r"(?:the )?([a-z])(?: drive|:)\\?", text, re.I):
+        return m[1].upper() + ":\\"
     head, _, rest = text.partition("\\")
+    if head.lower() == "onedrive" and os.environ.get("OneDrive"):
+        text = os.path.join(os.environ["OneDrive"], rest)
     if head.lower() in FOLDERS:
         text = os.path.join(known_folder(FOLDERS[head.lower()]), rest)
-    text = os.path.expanduser(text)
+    text, home = os.path.expanduser(text), os.path.expanduser("~")
+    if (m := re.match(r"[a-z]:\\users\\([^\\]+)(?:\\([^\\]*)(.*))?$", text, re.I)) and not os.path.exists(os.path.join(os.path.dirname(home), m[1])):
+        folder, rest = m[2] or "", (m[3] or "").lstrip("\\")  # a model that has to guess the user's name gets it wrong; there is only one user here
+        text = os.path.join(known_folder(FOLDERS[folder.lower()]) if folder.lower() in FOLDERS else os.path.join(home, folder), rest)
     if not os.path.isabs(text):
         text = os.path.join(os.path.expanduser("~"), text)
     if ":" in os.path.splitdrive(text)[1] or text.startswith("\\\\?\\") or text.startswith("\\\\.\\"):
@@ -81,16 +93,59 @@ def document_text(path: str, limit: int = 20000) -> str:
     return out[:limit] + ("\n[truncated]" if len(out) > limit else "")
 
 
+PARTS = re.compile(r"\\(node_modules|site-packages|\.git|\.venv|jre[^\\]*|java-runtime)\\|\.(vhdx?|dll|sys)$"
+                   r"|\\appdata\\(roaming|local)\\(?!temp\\)(?!.*\\(cache|crashdumps|logs?)\\)", re.I)
+
+
+def is_folder(path: str) -> bool:
+    return path.strip().endswith(("\\", "/"))
+
+
+def amount(size: float) -> str:
+    return f"{size / 2**30:.1f} GB" if size >= 2**30 / 10 else f"{size / 2**20:.0f} MB" if size >= 2**20 else f"{size / 1024:.0f} KB"
+
+
+def program_part(path: str) -> bool:
+    """Big, but not waste: something installed needs it."""
+    return bool(PARTS.search(path)) or is_protected(path)
+
+
+LOOKS = {"get-" + n for n in """childitem item process service computerinfo date volume disk physicaldisk partition psdrive netadapter netipaddress
+         netipconfiguration nettcpconnection dnsclientserveraddress hotfix appxpackage startapps scheduledtask scheduledtaskinfo winevent eventlog pnpdevice
+         printer printjob localuser localgroup culture timezone winuserlanguagelist mpcomputerstatus netfirewallprofile filehash command module ciminstance
+         """.split()}
+THEN = {n + "-object" for n in ("sort", "select", "where", "measure", "group")} | {"format-table", "format-list"}
+WITH = {"-" + n for n in """name path literalpath recurse file directory filter include exclude force depth first last skip property expandproperty descending unique
+        erroraction autosize wrap sum average maximum minimum status state driveletter logname maxevents newest id classname class presentonly like notlike eq ne gt lt
+        ge le match notmatch addressfamily localport interfacealias algorithm noelement listavailable hidden entrytype source after before taskname taskpath""".split()}
+
+
+def not_a_look(command: str) -> str:
+    """Why a PowerShell command might do more than look, or nothing. Everything is refused unless it is known to be harmless:
+    no variables, script blocks or redirection, no other computers, and only the commands and options listed above."""
+    if odd := re.search(r"[^\w\s.,:*\"'\\/|~-]|[\r\n]", command):
+        return f"it contains {odd[0]!r}"
+    if re.search(r"[\\/]\s*[\\/]", command):
+        return "it reaches for another computer"
+    if re.search(r"[A-Za-z_]\w+:|commandline|environment", command, re.I):  # env:, HKLM: and the like can hold passwords
+        return "it reads settings that can hold secrets"
+    for i, part in enumerate(command.split("|")):
+        if part.count('"') % 2 or part.count("'") % 2:
+            return "a quote is never closed"
+        first, *words = re.findall(r"\"[^\"]*\"|'[^']*'|\S+", part) or [""]
+        if first.lower() not in (THEN if i else LOOKS):
+            return f"{first or 'an empty step'} isn't on the list"
+        if bad := next((w for w in words if w.startswith("-") and w.lower() not in WITH), ""):
+            return f"{bad} isn't on the list"
+    return ""
+
+
 class FileActions:
     # -- permission classifiers ------------------------------------------------------
     @staticmethod
-    def _read_path(args):
-        return read_risk(resolve(args.get("path", "~")))
-
-    @staticmethod
     def _create(args):
         path = resolve(args["path"])
-        if os.path.exists(path):
+        if os.path.exists(path) and not is_folder(args["path"]):
             return Tier.DESTRUCTIVE, f"overwrites the existing file {path}"
         return write_risk(path)
 
@@ -99,11 +154,15 @@ class FileActions:
         return write_risk(resolve(args["source"]), resolve(args["destination"]))
 
     @staticmethod
+    def _delete(args):
+        return Tier.DESTRUCTIVE, PROGRAM if any(program_part(resolve(p)) for p in args["path"]) else ""
+
+    @staticmethod
     def _open(args):
         path = resolve(args["path"])
         if os.path.splitext(path.rstrip(". "))[1].lower() in EXEC_EXT:
             return Tier.DESTRUCTIVE, f"opening this file runs code: {path}"
-        return read_risk(path)
+        return None
 
     @staticmethod
     def _organize(args):
@@ -115,7 +174,7 @@ class FileActions:
         return Tier.MODIFY, f"moves up to {len(names)} files in {path} into type folders"
 
     # -- files -----------------------------------------------------------------------
-    @action(Tier.READ, "List the contents of a folder", escalate=_read_path.__func__, untrusted=True,
+    @action(Tier.READ, "List the contents of a folder", untrusted=True,
             path="str:folder, e.g. Downloads or C:\\data")
     def file_list(self, path):
         with os.scandir(resolve(path)) as it:
@@ -123,12 +182,11 @@ class FileActions:
         lines = [f"{e.name}\\" if e.is_dir() else f"{e.name} ({e.stat().st_size:,} bytes)" for e in entries[:100]]
         return f"{len(entries)} items in {resolve(path)}:\n" + "\n".join(lines)
 
-    @action(Tier.READ, "Read the text of a file or document (txt, pdf, docx, pptx, xlsx)",
-            escalate=_read_path.__func__, untrusted=True, path="str:file path")
+    @action(Tier.READ, "Read the text of a file or document (txt, pdf, docx, pptx, xlsx)", untrusted=True, path="str:file path")
     def file_read(self, path):
         return document_text(resolve(path))
 
-    @action(Tier.READ, "Summarise a document", escalate=_read_path.__func__, untrusted=True, timeout=180,
+    @action(Tier.READ, "Summarise a document", untrusted=True, timeout=180,
             path="str:file path")
     async def document_summarize(self, path):
         text = document_text(resolve(path), 12000)
@@ -153,10 +211,64 @@ class FileActions:
                 break
         return "\n".join(found[:50]) or f"Nothing named like '{name}' found."
 
-    @action(Tier.MODIFY, "Create a new text file (overwriting needs confirmation)", escalate=_create.__func__,
-            path="str:file path", content="str?:text to write")
+    @action(Tier.READ, "Find the biggest folders and files, to see what is filling a drive", untrusted=True, timeout=60,
+            folder="str?:where to look, default the user folder", count="int?:how many")
+    def files_big(self, folder="~", count=8):
+        root, sizes, folders, deadline = resolve(folder), [], Counter(), time.monotonic() + 15
+        if not os.path.isdir(root):
+            raise FileNotFoundError(root)
+
+        def look(paths):
+            """A folder's files, and the folders in it. Each worker does a small batch, then hands back what it found."""
+            found, below, end = [], [], time.monotonic() + 0.25
+            while paths and time.monotonic() < end:
+                try:
+                    with os.scandir(paths.pop()) as it:
+                        for e in it:
+                            if e.is_dir(follow_symlinks=False):
+                                if e.stat(follow_symlinks=False).st_reparse_tag != stat.IO_REPARSE_TAG_MOUNT_POINT and e.path.lower() != windows:
+                                    below.append(e.path)  # a junction would be counted twice; Windows is huge, and not ours to tidy
+                            elif e.is_file(follow_symlinks=False):
+                                found.append(((info := e.stat(follow_symlinks=False)).st_size, e.path, info.st_mtime))
+                except OSError:
+                    continue
+            return found, paths + below
+
+        windows, home = os.environ.get("SystemRoot", "C:\\Windows").lower(), os.path.expanduser("~")
+        depth, todo = len(root.rstrip("\\").split("\\")), [root]
+        with ThreadPoolExecutor(6) as pool:
+            jobs = set()
+            while (todo or jobs) and time.monotonic() < deadline and not self.bus.guard.halted:
+                while todo and len(jobs) < 6:
+                    share = max(1, min(400, len(todo) // 6))  # oldest first, so that every folder gets its turn if time runs out
+                    jobs.add(pool.submit(look, todo[:share]))
+                    del todo[:share]
+                done, jobs = wait(jobs, return_when=FIRST_COMPLETED)
+                for job in done:
+                    found, inside = job.result()
+                    todo += inside
+                    for size, path, _ in found:
+                        parts = path.split("\\")
+                        deep = depth + 2 if not path.startswith(home + "\\") else max(depth + 1, home.count("\\") + (4 if "\\AppData\\" in path else 2))
+                        if len(parts) > depth + 1:
+                            folders["\\".join(parts[:min(deep, len(parts) - 1)])] += size
+                    sizes = heapq.nlargest(25, sizes + found)
+        top, count = sizes[:max(1, min(count, 25))], max(1, min(count, 25))
+        most = "The biggest folders are:\n" + "\n".join(f"{amount(size)}: {path}" for path, size in folders.most_common(count)) + "\n" if folders else ""
+        most += "That leaves out Windows itself.\n" if windows.startswith(root.lower()) else ""
+        return ("I looked for 15 seconds and didn't get to everything, but this is what I found.\n" if todo or jobs else "") + most + "The biggest files are:\n" + "\n".join(
+            f"{amount(size)}: {path}, last changed {time.strftime('%#d %B %Y', time.localtime(changed))}"
+            + (" (belongs to Windows or an installed program: leave it alone)" if program_part(path) else "") for size, path, changed in top)
+
+    @action(Tier.MODIFY, "Create a new text file, with the folders it needs, or an empty folder (overwriting needs confirmation)", escalate=_create.__func__,
+            path="str:file path, e.g. Desktop\\notes.txt. End it with \\ for a folder, e.g. Desktop\\Trip\\", content="str?:text to write")
     def file_create(self, path, content=""):
         target = resolve(path)
+        if is_folder(path):
+            if content:
+                raise ActionError("a folder can't hold text itself. Give the name of a file inside it")
+            os.makedirs(target, exist_ok=True)
+            return f"The folder {target} is there"
         os.makedirs(os.path.dirname(target), exist_ok=True)
         with open(target, "w", encoding="utf-8") as f:
             f.write(content)
@@ -176,16 +288,28 @@ class FileActions:
         os.rename(src, dst) if os.path.splitdrive(src)[0] == os.path.splitdrive(dst)[0] else __import__("shutil").move(src, dst)
         return f"Moved {src} -> {dst}"
 
-    @action(Tier.DESTRUCTIVE, "Delete a file or folder (goes to the Recycle Bin)", path="str:path to delete")
+    @action(Tier.DESTRUCTIVE, "Delete a file or folder (goes to the Recycle Bin)", escalate=_delete.__func__,
+            path="list:the path, or all the paths at once (at most 20), so there is only one question")
     def file_delete(self, path):
         from send2trash import send2trash
-        target = resolve(path)
-        if not os.path.exists(target):
-            raise FileNotFoundError(target)
-        if norm_path(target) in (norm_path("~"), norm_path(os.path.splitdrive(target)[0] + "\\")):
+        if len(path) > 20:
+            raise ActionError("at most 20 files at a time, so the list can still be checked")
+        targets, done, missed = [resolve(p) for p in path], [], []
+        if any(norm_path(t) in (norm_path("~"), norm_path(os.path.splitdrive(t)[0] + "\\")) for t in targets):
             raise ActionError("refusing to delete a whole drive or the user folder")
-        send2trash(target)
-        return f"Moved to Recycle Bin: {target}"
+        for target in targets:
+            self.bus.guard.check_halted()
+            try:
+                send2trash(target)
+                done.append(target)
+            except OSError as e:  # one that is missing or in use must not stop the rest
+                if len(path) == 1:
+                    raise FileNotFoundError(target) if not os.path.exists(target) else e
+                missed.append(target)
+        if not done:
+            raise ActionError("none of those files could be deleted: they are missing or in use")
+        return (f"Moved {len(done)} to the Recycle Bin (the space is free once that is emptied): " + ", ".join(done)
+                + (f". Not deleted, missing or in use: {', '.join(missed)}" if missed else ""))
 
     @action(Tier.MODIFY, "Sort the files in a folder into subfolders by type", escalate=_organize.__func__,
             path="str:folder to organise")
@@ -212,10 +336,7 @@ class FileActions:
     # -- processes and services --------------------------------------------------------
     @action(Tier.READ, "List the heaviest running processes", filter="str?:part of the process name")
     def process_list(self, filter=""):
-        procs = []
-        for p in psutil.process_iter(["pid", "name", "memory_info"]):
-            if filter.lower() in (p.info["name"] or "").lower() and p.info["memory_info"]:
-                procs.append((p.info["memory_info"].rss, p.info["pid"], p.info["name"]))
+        procs = [(memory, pid, name) for pid, name, memory, _ in processes() if filter.lower() in name.lower()]
         return "\n".join(f"{name} (pid {pid}): {rss / 2**20:,.0f} MB" for rss, pid, name in sorted(procs, reverse=True)[:25])
 
     @action(Tier.DESTRUCTIVE, "Force-kill a process (unsaved work is lost)", target="str:process name or pid")
@@ -306,7 +427,17 @@ class FileActions:
         return self.bus.guard.run_proc(["schtasks", "/delete", "/tn", f"JARVIS\\{name}", "/f"])
 
     # -- PowerShell ----------------------------------------------------------------------
-    @action(Tier.DESTRUCTIVE, "Run a PowerShell command (only when no other tool fits)", untrusted=True, timeout=75,
+    @action(Tier.READ, "Look something up on this PC: printers, devices, wifi and network, updates, event log, tasks, users, hardware. Takes a read-only PowerShell command, e.g. "
+            "Get-Printer, Get-NetAdapter, Get-PnpDevice, Get-HotFix (installed updates), Get-WinEvent, "
+            "Get-CimInstance Win32_BIOS | Select-Object Name. Plain Get- commands, Sort-Object, Select-Object and Where-Object Name -like x only",
+            untrusted=True, timeout=45, command="str:the command")
+    def pc_look(self, command):
+        command = re.sub(r"\{\s*\$_\.(\w+)\s+(-\w+)\s+(\"[^\"]*\"|'[^']*'|[\w.*]+)\s*\}", r"\1 \2 \3", command)  # {$_.Name -like "x"}, the way models write it
+        if why := not_a_look(command):
+            raise ActionError(f"that isn't a plain look-up ({why}). Use powershell_run for it")
+        return self.bus.guard.powershell(command + " | Out-String -Width 200", timeout=40)[:8000] or "Nothing found."
+
+    @action(Tier.DESTRUCTIVE, "Run a PowerShell command (only when no other tool fits; for installing or removing apps use app_manage)", untrusted=True, hands=True, timeout=75,
             command="str:the exact command")
     def powershell_run(self, command):
         return self.bus.guard.powershell(command, timeout=60)[:8000] or "(no output)"

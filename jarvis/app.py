@@ -1,13 +1,20 @@
 """Wires the agents together."""
 import asyncio
+import time
 
 from .plain import explain, plain
 from .agents.automation import AutomationAgent
+from .agents.camera import CameraAgent
 from .agents.google import GoogleAgent
+from .agents.home import HomeAgent
+from .agents.lab import LabAgent
+from .agents.media import MediaAgent
 from .agents.memory import MemoryAgent
 from .agents.monitor import MonitorAgent
-from .agents.orchestrator import Orchestrator
+from .agents.orchestrator import STOP, Orchestrator, clean
+from .agents.remote import RemoteAgent
 from .agents.research import BackupSearchAgent, ResearchAgent
+from .agents.sentinel import SentinelAgent
 from .agents.system import SystemAgent
 from .agents.vision import VisionAgent
 from .agents.voice import VoiceAgent
@@ -16,6 +23,7 @@ from .config import DATA
 from .db import DB
 from .guard import Guard
 from .llm import LLM
+from .persona import greeting
 
 
 class App:
@@ -33,9 +41,16 @@ class App:
         self.monitor = MonitorAgent(bus)
         self.automation = AutomationAgent(bus)
         GoogleAgent(bus)
+        MediaAgent(bus)
+        self.camera = CameraAgent(bus, self.llm)
+        self.lab = LabAgent(bus, self.llm)
+        self.home = HomeAgent(bus)
+        self.sentinel = SentinelAgent(bus)
         self.orchestrator = Orchestrator(bus, self.llm, self.memory)
         self.voice = VoiceAgent(bus, self.orchestrator.handle)
-        self.automation.runner = lambda step: self.orchestrator.handle(step, "routine")
+        self.voice.judge = self.orchestrator.addressed
+        self.remote = RemoteAgent(bus, self.orchestrator.handle, self.orchestrator.stop_turns)
+        self.automation.runner = self.home.runner = lambda step: self.orchestrator.handle(step, "routine")
 
     async def start(self):
         await self.bus.start()
@@ -47,26 +62,33 @@ class App:
             try:
                 await asyncio.to_thread(self.voice.open)
                 self.bus.publish("notice", {"text": f"Listening for '{self.cfg['voice']['wake_word']}' "
-                                            f"(speech recognition on {self.voice.ears.device})."})
+                                            f"(speech recognition on {self.voice.ears.device}, voice: {self.voice.mouth.name})."})
+                hello = greeting(self.cfg, time.localtime().tm_hour)
+                self.voice.say(hello)
+                self.bus.publish("reply", {"turn": "hello", "text": hello, "spoken": True}, "orchestrator")
             except Exception as e:
                 self.bus.publish("error", {"message": "I can't use the microphone or speaker, so voice is off. " + explain(e),
                                             "detail": repr(e)})
         try:
             await asyncio.to_thread(self.memory.load)
             self.bus.publish("notice", {"text": "Memory is ready."})
+            await asyncio.to_thread(self.orchestrator.pick_tools, "hello")  # these two make the first request slow otherwise
+            await asyncio.to_thread(self.lab._math, kind="plot", expression="sin(x)", low=0, high=1)
         except Exception as e:
             self.bus.publish("error", {"message": "I couldn't load my memory, so I won't remember things for now. " + explain(e),
                                         "detail": repr(e)})
 
     async def stop(self):
         self.voice.close()
+        self.camera.off()
+        self.lab.close()
         await self.bus.stop()
         await self.llm.close()
         self.db.close()
 
     def submit(self, text: str, source: str = "text"):
         """A typed or spoken line: the answer to a pending confirmation, or a new request."""
-        if self.guard.answer_text(text, voice=source == "voice"):
+        if not STOP.fullmatch(clean(text)) and self.guard.answer_text(text):
             return None
         return self.bus.spawn(self.orchestrator.handle(text, source))
 

@@ -26,3 +26,7 @@ def test_errors_are_explained_in_everyday_words():
     assert explain(ValueError("ActionError: no such app")) == "No such app."
     assert explain(ValueError("RuntimeError: boom")).startswith("Something went wrong")
     assert "internet" in explain("ConnectError: [Errno 11001] getaddrinfo failed")
+
+
+def test_units_and_program_names_are_spoken_as_words():
+    assert speech("Chrome.exe uses 2,414 MB of 16GB.") == "Chrome uses 2,414 megabytes of 16 gigabytes."

@@ -1,3 +1,6 @@
-# Optional: lets faster-whisper use an NVIDIA GPU. Free to download, NOT open source (NVIDIA EULA).
+# Optional: lets speech recognition and the Kokoro voice use an NVIDIA GPU. Free to download, NOT open source (NVIDIA EULA).
 nvidia-cublas-cu12
 nvidia-cudnn-cu12==9.*
+nvidia-cufft-cu12
+nvidia-cuda-runtime-cu12
+onnxruntime-gpu==1.23.2

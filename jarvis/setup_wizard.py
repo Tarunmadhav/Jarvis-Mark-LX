@@ -1,4 +1,4 @@
-"""First-run wizard: keys (tested before saving), Ollama, local models."""
+"""First-run wizard: who JARVIS is, keys (tested before saving), Ollama, local models, voices."""
 import getpass
 import os
 import shutil
@@ -9,7 +9,17 @@ import httpx
 
 from . import keys
 from .config import set_secret
-from .models import download_all
+from .models import BIG_VOICES, download_all, install_big_voice
+from .persona import PERSONAS
+
+INTRO = """
+ This is the PC version of the films' JARVIS, so some things are honest stand-ins:
+   - The suit itself (flight, armour, assembly, combat) can't exist on a PC, and nothing here pretends otherwise.
+   - Suit status is a full health check of this computer.
+   - Combat assistance is security monitoring: new programs, USB drives, startup changes, failed logins, odd connections.
+   - Holograms are floating 3D panels on the screen, which you can move with your hands through the webcam.
+   - The voice is an original one with that manner. It is not a copy of the actor's voice.
+"""
 
 
 def ask(question: str) -> bool:
@@ -54,11 +64,44 @@ def setup_ollama(cfg) -> None:
         subprocess.run([exe, "pull", model])
 
 
+def setup_persona(cfg) -> None:
+    names = " or ".join(p["name"] for p in PERSONAS.values())
+    pick = input(f"\nWho should answer, {names}? [{PERSONAS[cfg['persona']['active']]['name']}]: ").strip().lower()
+    if pick in PERSONAS:
+        cfg["persona"]["active"] = pick
+    who = input(f"What should I call you (Sir, boss, mate, your name, or 'none')? [{cfg['persona']['address'] or 'none'}]: ").strip()
+    if who:
+        cfg["persona"]["address"] = "" if who.lower() == "none" else who[:24]
+
+
+def setup_voice(cfg) -> None:
+    from .tts import bench_results, benchmark
+    target, known = cfg["voice"]["latency_target_ms"], bench_results()
+    print(f"\nVoice. The goal is to start speaking within {target} ms, so each voice is timed on this PC and the best one that is quick enough is used.")
+    try:
+        print("  Timing Kokoro ...")
+        print(f"  Kokoro starts after {benchmark('kokoro')['first_ms']} ms.")
+    except Exception as e:
+        print(f"  Kokoro did not run ({type(e).__name__}: {e}). The lighter Piper voice will be used.")
+    for engine, label in (("qwen", "Qwen3-TTS (the richest voice, wants a graphics card with 8 GB or more)"),
+                          ("maya", "Maya1 (laughs, sighs and whispers, wants 8 GB or more)")):
+        if engine in known:
+            print(f"  {label}: already timed, it starts after {known[engine]['first_ms']} ms.")
+            continue
+        if not ask(f"  Install {label}? About 10 GB to download, from {BIG_VOICES[engine]}"):
+            continue
+        try:
+            install_big_voice(engine)
+            print(f"  It starts after {benchmark(engine)['first_ms']} ms.")
+        except Exception as e:
+            print(f"  That didn't work ({type(e).__name__}: {str(e)[:200]}). Kokoro stays in charge.")
+
+
 def setup_google() -> None:
     from .agents.google import sign_in, why_sign_in_failed
 
     label, link, lose = keys.GOOGLE_HELP
-    print(f"\n{label} - {link}\n  Create an OAuth client of type 'Desktop app', enable the Gmail and Calendar APIs,\n"
+    print(f"\n{label} - {link}\n  Create an OAuth client of type 'Desktop app', enable the Gmail, Calendar and Drive APIs,\n"
           "  and add your own email under Test users on the OAuth consent screen.")
     if keys.saved("GOOGLE_REFRESH_TOKEN") and not ask("  Already signed in. Sign in again?"):
         return
@@ -104,8 +147,12 @@ def setup_keys(cfg) -> None:
 
 
 def run_wizard(cfg) -> None:
-    print("=" * 60 + "\n JARVIS setup\n" + "=" * 60)
+    print("=" * 60 + "\n JARVIS setup\n" + "=" * 60 + INTRO)
     try:
+        setup_persona(cfg)
+        address = input(f"\nHome Assistant address, if you have one [{cfg['home']['url'] or 'none'}]: ").strip()
+        if address.startswith(("http://", "https://")):
+            cfg["home"]["url"] = address
         setup_keys(cfg)
         setup_google()
         setup_ollama(cfg)
@@ -116,6 +163,7 @@ def run_wizard(cfg) -> None:
         failed = download_all(cfg)
         if failed:
             print("Some downloads failed; run setup again when online.")
+        setup_voice(cfg)
     except (KeyboardInterrupt, EOFError):
         print("\nSetup interrupted. Run it again with: python -m jarvis --setup")
         return

@@ -57,6 +57,8 @@ def make(tmp_path, monkeypatch):
     async def factory(llm=None):
         cfg = Config(tmp_path / "config.json")
         cfg["permissions"]["confirm_timeout"] = 1
+        cfg["monitor"].update(disk_warn=101, disk_crit=101)  # this PC's own alerts would talk into the voice tests
+        cfg["providers"]["ollama"]["enabled"] = False  # nor the real model on this PC, which would make the tests slow and different each time
         app = App(cfg, db_path=tmp_path / "test.db", llm=llm, embedder=fake_embed)
         await app.start()
         try:

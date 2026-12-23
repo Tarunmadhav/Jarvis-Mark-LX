@@ -7,7 +7,7 @@ import sys
 import threading
 
 from .app import App
-from .config import DATA, ROOT, Config
+from .config import DATA, ROOT, Config, full_speed
 from .hotkeys import Hotkeys
 from .server import Server
 
@@ -32,9 +32,7 @@ def console(app, loop, stop):
         elif topic == "transcript":
             print(f"you (voice)> {event['text']}")
         elif topic == "confirm":
-            word = "confirm" if event["tier"] == "DESTRUCTIVE" else "yes"
-            print(f"\n*** {event['tier']}: {event['action']} {event['detail']}\n    {event['reason']}\n"
-                  f"    type '{word}' to allow, 'no' to refuse ({event['timeout']}s)")
+            print(f"\n*** {event['question']}? {event['detail']}\n    {event['reason']}\n    Type yes or no ({event['timeout']}s)")
         elif topic == "notice":
             print(f"  {event['text']}")
         elif topic == "alert":
@@ -99,6 +97,7 @@ def main():
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8", errors="replace")
     DATA.mkdir(parents=True, exist_ok=True)
+    full_speed()
     cfg = Config()
     # both ends must be a terminal: Windows reports the NUL device as a tty
     if args.setup or (not cfg["setup_done"] and sys.stdin.isatty() and sys.stdout.isatty()):

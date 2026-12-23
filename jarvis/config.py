@@ -1,5 +1,7 @@
 """Paths, settings (data/config.json) and secrets (Windows Credential Manager)."""
 import copy
+import ctypes
+import functools
 import json
 import os
 import re
@@ -16,44 +18,66 @@ os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 SERVICE = "jarvis"
 IMPORT_LOCK = threading.RLock()  # the big ML packages share dependencies; import them one at a time
 SECRET_NAMES = [
-    "NVIDIA_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY", "HF_TOKEN",
+    "NVIDIA_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY", "SAMBANOVA_API_KEY", "COHERE_API_KEY",
+    "FREELLMAPI_KEY", "CUSTOM_API_KEY", "HF_TOKEN",
     "BRAVE_API_KEY", "OPENWEATHER_API_KEY", "PICOVOICE_ACCESS_KEY",
-    "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_REFRESH_TOKEN",
+    "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_REFRESH_TOKEN", "TELEGRAM_BOT_TOKEN", "HOME_ASSISTANT_TOKEN",
 ]
 
+VERSION = 3
 DEFAULTS = {
+    "version": VERSION,
     "setup_done": False,
     "providers": {
         "ollama": {"kind": "ollama", "url": "http://127.0.0.1:11434", "key": "", "enabled": True},
         "nim": {"kind": "openai", "url": "https://integrate.api.nvidia.com/v1", "key": "NVIDIA_API_KEY", "enabled": True},
         "groq": {"kind": "openai", "url": "https://api.groq.com/openai/v1", "key": "GROQ_API_KEY", "enabled": True},
         "openrouter": {"kind": "openai", "url": "https://openrouter.ai/api/v1", "key": "OPENROUTER_API_KEY", "enabled": True},
+        "gemini": {"kind": "openai", "url": "https://generativelanguage.googleapis.com/v1beta/openai", "key": "GEMINI_API_KEY", "enabled": True},
+        "sambanova": {"kind": "openai", "url": "https://api.sambanova.ai/v1", "key": "SAMBANOVA_API_KEY", "enabled": True},
+        "cohere": {"kind": "openai", "url": "https://api.cohere.ai/compatibility/v1", "key": "COHERE_API_KEY", "enabled": True},
+        # A router the user runs, which holds the keys of many free services: https://github.com/tashfeenahmed/freellmapi
+        "freellmapi": {"kind": "openai", "url": "http://localhost:3001/v1", "key": "FREELLMAPI_KEY", "enabled": True},
+        # Anything else that speaks the OpenAI format: LM Studio, a company server, another service.
+        "custom": {"kind": "openai", "url": "", "key": "CUSTOM_API_KEY", "enabled": True},
     },
+    "prefer": {"provider": "", "model": ""},  # "switch to Gemini": asked first; empty means the order in routes
     "models": {
         "quick": {
             "ollama": "nemotron-3-nano:4b",
             "nim": "nvidia/nemotron-3.5-lightning-30b-a3b",
             "groq": "openai/gpt-oss-20b",
             "openrouter": "nvidia/nemotron-3.5-lightning:free",
+            "gemini": "gemini-3.5-flash-lite",
+            "sambanova": "gpt-oss-120b",
+            "cohere": "command-a-plus-05-2026",
+            "freellmapi": "auto:fast",
+            "custom": "",
         },
         "plan": {
             "ollama": "nemotron-3-nano:4b",
             "nim": "nvidia/nemotron-3-ultra-550b-a55b",
             "groq": "openai/gpt-oss-120b",
             "openrouter": "nvidia/nemotron-3-ultra-550b-a55b:free",
+            "gemini": "gemini-helium",
+            "sambanova": "gpt-oss-120b",
+            "cohere": "command-a-plus-05-2026",
+            "freellmapi": "auto:smart",
+            "custom": "",
         },
         "vision": {
-            "ollama": "",
+            "ollama": "qwen3-vl:2b",
             "nim": "nvidia/nemotron-3.5-super-vl-120b-a12b",
             "groq": "",
             "openrouter": "nvidia/nemotron-3.5-super-vl:free",
+            "gemini": "gemini-helium",
         },
     },
-    # quick: local first. plan: the big cloud models first, local as the offline fallback.
+    # The fastest capable model first; the local one is the offline fallback, and enough on its own.
     "routes": {
-        "quick": ["ollama", "nim", "groq", "openrouter"],
-        "plan": ["nim", "groq", "openrouter", "ollama"],
-        "vision": ["ollama", "nim", "openrouter"],
+        "quick": ["nim", "gemini", "groq", "freellmapi", "custom", "openrouter", "sambanova", "cohere", "ollama"],
+        "plan": ["nim", "gemini", "groq", "freellmapi", "custom", "openrouter", "sambanova", "cohere", "ollama"],
+        "vision": ["ollama", "nim", "gemini", "openrouter"],
     },
     "voice": {
         "enabled": True,
@@ -62,22 +86,22 @@ DEFAULTS = {
         "wake_threshold": 0.5,
         "stt_model": "small.en",
         "stt_device": "auto",
-        "tts_voice": "en_GB-alan-medium",
+        "engine": "auto",  # auto, qwen, kokoro, maya or piper
+        "latency_target_ms": 600,  # auto drops to the next engine when first audio is slower than this
+        "expressive": False,  # Maya1, with emotion tags
+        "speed": 1.0,
+        "pitch": 0,  # semitones
         "speak_replies": True,
         "barge_in": True,
-        "barge_in_ratio": 2.5,  # raise if speakers make Jarvis interrupt itself
+        "conversational": False,
         "ptt_hotkey": "ctrl+alt+j",
         "input_device": "",
         "output_device": "",
     },
     "hotkeys": {"kill": "ctrl+alt+shift+k"},
     "permissions": {
-        # MODIFY actions that run without asking. DESTRUCTIVE always asks.
-        "auto_modify": [
-            "app_launch", "app_close", "window_focus", "window_arrange", "volume_set",
-            "brightness_set", "clipboard_write", "lock_screen", "open_settings",
-            "memory_remember", "reminder_add", "file_create", "file_open",
-        ],
+        # Everyday changes run without asking. Name one here to be asked first. DESTRUCTIVE always asks.
+        "ask_first": [],
         "confirm_timeout": 45,
     },
     "monitor": {
@@ -87,9 +111,32 @@ DEFAULTS = {
     },
     "memory": {"embed_model": "sentence-transformers/all-MiniLM-L6-v2", "consolidate_minutes": 60},
     "vision": {"cloud": False},
+    "persona": {"active": "jarvis", "address": "Sir"},
+    "camera": {"index": 0, "cloud": False},
+    "sentinel": {"enabled": True, "interval": 5},
+    "brief": {"feeds": ["https://feeds.bbci.co.uk/news/world/rss.xml"], "daily_at": ""},
+    "home": {"url": ""},
+    "remote": {"enabled": False, "chat_id": 0},
+    "scenes": {"good evening": {"lights": "on", "music": "", "focus": False, "open": []}},
     "ui": {"port": 8765, "performance_mode": False, "sounds": True, "launch": True},
     "city": "",
 }
+
+EMPTY_SCENE = {"lights": "", "music": "", "focus": False, "open": []}
+
+
+def full_speed(process: int = -1) -> bool:
+    """Ask Windows not to put a process on its power-saving cores, which it does to programs without a window.
+    Measured here: that made every spoken sentence take 1.3 s instead of 0.4 s. -1 is this process."""
+    state = (ctypes.c_ulong * 3)(1, 1, 0)  # version, "execution speed", not throttled
+    return bool(ctypes.windll.kernel32.SetProcessInformation(ctypes.c_void_p(process), 4, state, 12))
+
+
+@functools.cache
+def trusted():
+    """The certificates that web requests are checked against. Loading them can take seconds, so it happens once."""
+    import httpx
+    return httpx.create_ssl_context()
 
 
 def _merge(base: dict, patch: dict) -> dict:
@@ -99,7 +146,9 @@ def _merge(base: dict, patch: dict) -> dict:
         if key not in out:
             continue
         cur = out[key]
-        if isinstance(cur, dict):
+        if key == "scenes" and isinstance(value, dict):  # named by the user, so unknown names are kept
+            out[key] = {**cur, **{str(n): _merge(EMPTY_SCENE, v) for n, v in value.items() if isinstance(v, dict)}}
+        elif isinstance(cur, dict):
             if isinstance(value, dict):
                 out[key] = _merge(cur, value)
         elif isinstance(cur, bool):
@@ -119,6 +168,14 @@ class Config(dict):
         stored = {}
         if self.path.exists():
             stored = json.loads(self.path.read_text(encoding="utf-8"))
+        if stored.get("version", 1) < 2:  # these defaults changed; the saved copies were only the old defaults
+            stored.get("routes", {}).pop("quick", None)
+            if not stored.get("models", {}).get("vision", {}).get("ollama", "x"):  # there was no local eye before
+                del stored["models"]["vision"]["ollama"]
+        if stored.get("version", 1) < 3:  # more AI services: an order nobody changed is replaced by the new one
+            old = {"quick": ["nim", "groq", "openrouter", "ollama"], "plan": ["nim", "groq", "openrouter", "ollama"], "vision": ["ollama", "nim", "openrouter"]}
+            stored["routes"] = {k: v for k, v in stored.get("routes", {}).items() if v != old.get(k)}
+            stored["version"] = VERSION
         super().__init__(_merge(DEFAULTS, stored))
 
     def update_from(self, patch: dict) -> None:
@@ -170,19 +227,24 @@ def set_secret(name: str, value: str) -> None:
 
 _known: list[str] = []
 _PATTERNS = re.compile(
-    r"(nvapi-[\w-]{10,}|gsk_\w{10,}|sk-or-[\w-]{10,}|sk-[\w-]{20,}|hf_\w{20,}|gh[pousr]_\w{20,}"
+    r"(nvapi-[\w-]{10,}|freellmapi-[\w-]{10,}|gsk_\w{10,}|sk-or-[\w-]{10,}|sk-[\w-]{20,}|hf_\w{20,}|gh[pousr]_\w{20,}"
     r"|AIza[\w-]{30,}|AKIA[0-9A-Z]{16}|(?<=Bearer )[\w.~+/=-]{12,}"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"
     r"|(?i:(?<=password=)|(?<=password: )|(?<=token=)|(?<=api_key=)|(?<=apikey=)|(?<=appid=))[^\s&\"']{4,})"
 )
 
 
-def redact(text: str) -> str:
-    """Strip secrets before anything is logged, stored or shown."""
+def hide_own_keys(text: str) -> str:
+    """JARVIS may read private files for the user, but its own keys never go to a model."""
     if not _known:
         _known.extend(v for v in (get_secret(n) for n in SECRET_NAMES) if len(v) >= 8)
         _known.append("\0")  # marks the cache as filled
     for value in _known:
         if value != "\0":
             text = text.replace(value, "[redacted]")
-    return _PATTERNS.sub("[redacted]", text)
+    return text
+
+
+def redact(text: str) -> str:
+    """Strip secrets before anything is logged, stored or shown."""
+    return _PATTERNS.sub("[redacted]", hide_own_keys(text))

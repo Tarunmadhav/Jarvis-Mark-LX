@@ -1,0 +1,4 @@
+# Only for the optional big voices (Qwen3-TTS, Maya1); they live in .venv-voice because their libraries clash with ours.
+qwen-tts==0.1.1
+snac==1.2.1
+bitsandbytes

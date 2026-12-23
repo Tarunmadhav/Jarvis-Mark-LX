@@ -34,7 +34,11 @@ class Context:
     user_text: str = ""
     source: str = "text"
     tainted: bool = False
+    refused: bool = False  # the person has said no to something in this request
+    stopped: bool = False  # the person called this request off: nothing more may start
     urls: set = field(default_factory=set)
+    busy: int = 0  # actions running for it right now
+    said_no: set = field(default_factory=set)  # exact calls the person refused, so the same question never comes twice
 
 
 @dataclass
@@ -61,11 +65,13 @@ class Spec:
     untrusted: bool = False  # result may contain attacker-controlled text
     internal: bool = False  # not offered to the model, not guarded
     egress: bool = False  # sends its url argument to an arbitrary host
+    ask: bool = False  # always needs a yes, whatever its tier
+    hands: bool = False  # can press keys or click: never while a question is open, or it could answer it
     timeout: float = 60
 
 
-def action(tier, desc, *, escalate=None, composite=False, untrusted=False, internal=False, egress=False, timeout=60,
-           **params):
+def action(tier, desc, *, escalate=None, composite=False, untrusted=False, internal=False, egress=False, ask=False, hands=False,
+           timeout=60, **params):
     """Mark a method as an action. params: name="type:description", type ending in ? = optional."""
     parsed = {}
     for name, text in params.items():
@@ -73,7 +79,7 @@ def action(tier, desc, *, escalate=None, composite=False, untrusted=False, inter
         parsed[name] = (typ.rstrip("?"), not typ.endswith("?"), about)
 
     def wrap(fn):
-        fn._spec = Spec(fn.__name__, tier, desc, parsed, escalate, composite, untrusted, internal, egress, timeout)
+        fn._spec = Spec(fn.__name__, tier, desc, parsed, escalate, composite, untrusted, internal, egress, ask, hands, timeout)
         return fn
 
     return wrap
@@ -114,7 +120,7 @@ def tool_schema(spec: Spec) -> dict:
             "parameters": {"type": "object", "properties": props, "required": required}}}
 
 
-NOISY = {"audio_level", "token", "stats", "agent_status"}  # UI telemetry, not logged
+NOISY = {"audio_level", "token", "stats", "agent_status", "camera_frame", "scan", "plot", "unsure", "voice_started"}  # UI telemetry and talk in the room, not logged
 
 
 class Agent:
@@ -125,6 +131,7 @@ class Agent:
         self.cfg = bus.cfg
         self.inbox: asyncio.Queue[Message] = asyncio.Queue()
         self.active = 0
+        self.changing = asyncio.Lock()  # one change at a time for each agent; different agents work side by side
         self.actions = {}
         for attr in dir(type(self)):
             fn = getattr(type(self), attr, None)
@@ -148,12 +155,9 @@ class Agent:
         try:
             args = msg.payload if spec.internal else validate(spec, msg.payload)
             if spec.internal:
-                result = await self._call(fn, args, msg.ctx)
-            elif spec.composite or spec.tier == Tier.READ:
+                result = await self.__call(fn, args, msg.ctx)
+            else:
                 result = await self._guarded(spec, fn, args, msg.ctx)
-            else:  # one state-changing action at a time, confirmation included
-                async with self.bus.guard.action_lock:
-                    result = await self._guarded(spec, fn, args, msg.ctx)
             kind, payload = "response", {"result": result}
         except Denied as e:
             payload = {"error": str(e), "retryable": False, "denied": True}
@@ -168,18 +172,24 @@ class Agent:
             self.bus.reply(Message(kind, self.name, msg.src, msg.action, payload, reply_to=msg.id))
 
     async def _guarded(self, spec, fn, args, ctx):
-        tier = await self.bus.guard.check(self.name, spec, args, ctx)
+        guard = self.bus.guard
+        tier = await guard.check(self.name, spec, args, ctx)
         try:
-            result = await asyncio.wait_for(self._call(fn, args, ctx), spec.timeout)
+            if spec.composite or spec.tier == Tier.READ:
+                result = await asyncio.wait_for(self.__call(fn, args, ctx), spec.timeout)
+            else:  # the question comes first, so that a slow answer holds up nobody else
+                async with guard.hands_lock if spec.hands else self.changing:
+                    await guard.recheck(spec, args, tier, ctx)
+                    result = await asyncio.wait_for(self.__call(fn, args, ctx), spec.timeout)
         except BaseException as e:
-            self.bus.guard.audit(self.name, spec.name, args, tier, "allowed", f"failed: {e!r}")
+            guard.audit(self.name, spec.name, args, tier, "allowed", f"failed: {e!r}")
             raise
-        self.bus.guard.audit(self.name, spec.name, args, tier, "allowed", str(result)[:500])
+        guard.audit(self.name, spec.name, args, tier, "allowed", str(result)[:500])
         if spec.untrusted and ctx:
             ctx.tainted = True
         return result
 
-    async def _call(self, fn, args, ctx):
+    async def __call(self, fn, args, ctx):  # two underscores: an agent's own helper must not replace it
         kwargs = dict(args)
         if "ctx" in inspect.signature(fn).parameters:
             kwargs["ctx"] = ctx

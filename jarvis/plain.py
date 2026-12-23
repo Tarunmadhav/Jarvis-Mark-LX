@@ -39,11 +39,22 @@ def plain(text: str) -> str:
     return text.replace("°C", " degrees")
 
 
+def to_you(text: str) -> str:
+    """'I take my coffee black' said back: 'you take your coffee black'."""
+    for old, new in ((r"\bi am\b|\bi'm\b", "you're"), (r"\bi was\b", "you were"), (r"\bi\b|\bme\b", "you"), (r"\bi'(ve|d|ll)\b", r"you'\1"),
+                     (r"\bmy\b", "your"), (r"\bmine\b", "yours"), (r"\bmyself\b", "yourself")):
+        text = re.sub(old, new, text, flags=re.I)
+    return text
+
+
 def speech(text: str) -> str:
     """For the voice only: also drop what nobody wants read aloud."""
     text = plain(text)
     text = re.sub(r"\s*\(saved [^()]*\)", "", text)  # where a memory came from stays on screen
     text = re.sub(r"https?://(?:www\.)?([^/\s]+)\S*", r"a link on \1", text)
+    for unit, word in (("KB", "kilobytes"), ("MB", "megabytes"), ("GB", "gigabytes"), ("TB", "terabytes")):
+        text = re.sub(rf"(?<=\d) ?{unit}\b", " " + word, text)
+    text = re.sub(r"\b([A-Za-z][\w-]+)\.exe\b", r"\1", text)
     text = re.sub(r"^\s*[-•]\s+", "", text, flags=re.M)
     text = re.sub(r"[*`#\\]+", " ", text).replace("_", " ").replace("->", " to ")
     return re.sub(r"[ \t]{2,}", " ", text).strip()

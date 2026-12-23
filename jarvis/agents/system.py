@@ -6,7 +6,9 @@ import json
 import os
 import re
 import time
+from datetime import datetime
 from urllib.parse import quote
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import psutil
 import win32api
@@ -17,6 +19,7 @@ import win32process
 
 from ..bus import Agent, ActionError, Tier, action
 from .files import FileActions
+from .media import site_for
 
 ALIASES = {"calc": "calculator", "explorer": "file explorer", "files": "file explorer", "chrome": "google chrome",
            "edge": "microsoft edge", "vscode": "visual studio code", "vs code": "visual studio code",
@@ -66,6 +69,33 @@ def focus(hwnd: int) -> None:
         win32api.keybd_event(win32con.VK_MENU, 0, win32con.KEYEVENTF_KEYUP, 0)
 
 
+SHELLS = {"cmd.exe", "powershell.exe", "pwsh.exe", "windowsterminal.exe", "openconsole.exe", "conhost.exe", "wt.exe", "mintty.exe"}
+HEAVY_BUTTON = re.compile(r"\b(send|pay|buy|purchase|order|checkout|subscribe|transfer|delete|remove|erase|format|uninstall|reset|"
+                          r"sign out|log ?out|deactivate|publish|post|submit|confirm|agree|accept)\b", re.I)
+
+
+def is_own(hwnd: int, title: str) -> bool:
+    """JARVIS's own windows hold the Approve button and its console, so it may never send input there."""
+    return title.lower().startswith("jarvis hud") or hwnd == ctypes.windll.kernel32.GetConsoleWindow()
+
+
+def input_risk(args):
+    """Typing into a command window or the Run box is the same as running a command."""
+    hits = find_windows(args.get("window", ""))
+    keys = str(args.get("keys", "")).lower().replace(" ", "")
+    if hits and (hits[0][2].lower() in SHELLS or hits[0][1].strip().lower() == "run"):
+        return Tier.DESTRUCTIVE, "typing there runs commands"
+    if keys in ("win+r", "winleft+r", "win+x", "winleft+x", "shift+delete", "alt+f4"):
+        return Tier.DESTRUCTIVE, "that shortcut can run commands, delete or close things"
+    return None
+
+
+def click_risk(args):
+    if HEAVY_BUTTON.search(str(args.get("name", ""))):
+        return Tier.DESTRUCTIVE, "that button may send, buy or delete something"
+    return input_risk(args)
+
+
 def best_app(name: str, apps: dict[str, str]) -> str | None:
     """Pick a Start menu entry: exact, then prefix, whole word, then close spelling."""
     n = name.lower().strip()
@@ -103,13 +133,17 @@ class SystemAgent(FileActions, Agent):
     def app_launch(self, name):
         match = best_app(name, self.apps())
         if not match:
+            if url := site_for(name):  # not installed, but it has a website
+                os.startfile(url)
+                return f"Right, opening {name} in your browser."
             raise ActionError(f"I couldn't find an app called '{name}' on this PC")
         os.startfile(f"shell:AppsFolder\\{self.apps()[match]}")
-        return f"Sure, I've opened {match}."
+        return f"Right, opening {match}."
 
     @action(Tier.MODIFY, "Close an application's windows (it may ask to save)", name="str:app or window name")
     def app_close(self, name):
-        hits = [w for w in find_windows(name) if "jarvis" not in w[1].lower()]
+        name = re.sub(r"^(?:all )?(?:of )?(?:my |the )?| (?:windows?|apps?)$", "", name.strip(), flags=re.I) or name
+        hits = [w for w in find_windows(name) if not is_own(w[0], w[1])]
         if not hits:
             raise ActionError(f"I can't see an open window called '{name}'")
         for hwnd, _, _ in hits:
@@ -126,13 +160,13 @@ class SystemAgent(FileActions, Agent):
             raise ActionError(f"I can't see an open window called '{name}'")
         return hits[0]
 
-    @action(Tier.MODIFY, "Bring a window to the front", name="str:part of the window title or app name")
+    @action(Tier.MODIFY, "Bring a window to the front", hands=True, name="str:part of the window title or app name")
     def window_focus(self, name):
         hwnd, title, _ = self._window(name)
         focus(hwnd)
         return f"Focused {title}"
 
-    @action(Tier.MODIFY, "Minimise, maximise, restore or move/resize a window", name="str:window title or app name",
+    @action(Tier.MODIFY, "Minimise, maximise, restore or move/resize a window", hands=True, name="str:window title or app name",
             operation="str:minimize, maximize, restore or move", x="int?:left", y="int?:top",
             width="int?:width", height="int?:height")
     def window_arrange(self, name, operation, x=None, y=None, width=None, height=None):
@@ -149,6 +183,15 @@ class SystemAgent(FileActions, Agent):
         else:
             raise ValueError("operation must be minimize, maximize, restore or move")
         return f"{operation}: {title}"
+
+    @action(Tier.READ, "Tell the time and date in another city or country", place="str:the city or country",
+            zone="str:its IANA time zone, e.g. Asia/Tokyo or America/New_York")
+    def world_clock(self, place, zone):
+        try:
+            there = datetime.now(ZoneInfo(zone.strip()))
+        except (ZoneInfoNotFoundError, ValueError, OSError):
+            raise ActionError(f"{zone} isn't a time zone I know. It should look like Asia/Tokyo")
+        return f"It's {there:%#I:%M %p} on {there:%A %#d %B} in {place}."
 
     # -- clipboard -------------------------------------------------------------------
     @staticmethod
@@ -190,15 +233,15 @@ class SystemAgent(FileActions, Agent):
     def _target(self, name) -> str:
         """Focus the window input should go to. JARVIS's own window is off limits (it holds Approve)."""
         hwnd, title, _ = self._window(name)
-        if "jarvis" in title.lower():
-            raise ActionError("JARVIS will not send input to its own window")
+        if is_own(hwnd, title):
+            raise ActionError("I don't press my own buttons")
         focus(hwnd)
         time.sleep(0.25)
         if win32gui.GetForegroundWindow() != hwnd:
             raise ActionError(f"could not bring '{title}' to the front, so nothing was sent")
         return title
 
-    @action(Tier.MODIFY, "Type text into a window", window="str:title of the window to type into",
+    @action(Tier.MODIFY, "Type text into a window", escalate=input_risk, hands=True, window="str:title of the window to type into",
             text="str:text to type", press_enter="bool?:press Enter afterwards")
     def input_type(self, window, text, press_enter=False):
         gui, title = self._gui(), self._target(window)
@@ -220,7 +263,7 @@ class SystemAgent(FileActions, Agent):
             gui.press("enter")
         return f"Typed {len(text)} characters into {title}"
 
-    @action(Tier.MODIFY, "Press a key combination in a window", window="str:window title",
+    @action(Tier.MODIFY, "Press a key combination in a window", escalate=input_risk, hands=True, window="str:window title",
             keys="str:e.g. ctrl+s or enter")
     def input_hotkey(self, window, keys):
         gui, title = self._gui(), self._target(window)
@@ -231,7 +274,7 @@ class SystemAgent(FileActions, Agent):
         gui.hotkey(*parts)
         return f"Pressed {keys} in {title}"
 
-    @action(Tier.MODIFY, "Click or scroll at screen coordinates in a window", window="str:window title",
+    @action(Tier.MODIFY, "Click or scroll at screen coordinates in a window", hands=True, window="str:window title",
             x="int:screen x", y="int:screen y", button="str?:left or right", clicks="int?:1 or 2",
             scroll="int?:scroll amount instead of a click")
     def input_mouse(self, window, x, y, button="left", clicks=1, scroll=0):
@@ -241,10 +284,53 @@ class SystemAgent(FileActions, Agent):
             gui.scroll(scroll, x=x, y=y)
             return f"Scrolled {scroll} in {title}"
         hit = win32gui.GetAncestor(win32gui.WindowFromPoint((x, y)), win32con.GA_ROOT)
-        if "jarvis" in win32gui.GetWindowText(hit).lower():
-            raise ActionError("JARVIS will not click its own window")
+        if is_own(hit, win32gui.GetWindowText(hit)):
+            raise ActionError("I don't press my own buttons")
         gui.click(x=x, y=y, button="right" if button == "right" else "left", clicks=2 if clicks == 2 else 1)
         return f"Clicked ({x}, {y}) in {title}"
+
+    # -- on-screen controls, by name (what a screen reader sees) ------------------------
+    @staticmethod
+    def _controls(hwnd, limit=400):
+        import uiautomation as auto
+        pressable = {"ButtonControl", "HyperlinkControl", "MenuItemControl", "TabItemControl", "ListItemControl", "CheckBoxControl",
+                     "RadioButtonControl", "ComboBoxControl", "EditControl", "TreeItemControl", "SplitButtonControl"}
+        found, queue, deadline = [], [auto.ControlFromHandle(hwnd)], time.monotonic() + 8
+        while queue and len(found) < limit and time.monotonic() < deadline:
+            control = queue.pop(0)
+            for child in control.GetChildren():
+                queue.append(child)
+                if child.ControlTypeName in pressable and child.Name.strip():
+                    found.append(child)
+        return found
+
+    @action(Tier.READ, "List the buttons, links and fields in a window", untrusted=True, timeout=30, window="str:window title or app name")
+    def ui_list(self, window):
+        import uiautomation as auto
+        hwnd, title, _ = self._window(window)
+        with auto.UIAutomationInitializerInThread():
+            names = [f"{c.ControlTypeName.removesuffix('Control').lower()}: {c.Name.strip()[:80]}" for c in self._controls(hwnd)]
+        return f"In {title}:\n" + "\n".join(dict.fromkeys(names[:120])) if names else "I can't see any named controls there."
+
+    @action(Tier.MODIFY, "Press a button, link, tab or menu item in a window by its name", escalate=click_risk, hands=True, timeout=30,
+            window="str:window title or app name", name="str:the text on the button or link")
+    def ui_click(self, window, name):
+        import uiautomation as auto
+        title = self._target(window)
+        with auto.UIAutomationInitializerInThread():
+            controls = {c.Name.strip().lower(): c for c in reversed(self._controls(win32gui.GetForegroundWindow()))}
+            wanted = name.strip().lower()
+            key = wanted if wanted in controls else next((k for k in controls if wanted in k), None) \
+                or next(iter(difflib.get_close_matches(wanted, controls, 1, 0.75)), None)
+            if not key:
+                raise ActionError(f"I can't see anything called '{name}' in that window")
+            if HEAVY_BUTTON.search(key) and not HEAVY_BUTTON.search(name):  # the real label is heavier than what was approved
+                raise ActionError(f"the closest match is '{key}', so ask me for that by name if you want it pressed")
+            self.bus.guard.check_halted()
+            control = controls[key]
+            pattern = control.GetPattern(auto.PatternId.InvokePattern)
+            pattern.Invoke() if pattern else control.Click(simulateMove=False)
+        return f"Pressed {key} in {title}."
 
     # -- settings, sound, display, radios, power --------------------------------------
     def _volume(self):
@@ -258,9 +344,12 @@ class SystemAgent(FileActions, Agent):
         v = self._volume()
         return f"Volume {round(v.GetMasterVolumeLevelScalar() * 100)}%" + (" (muted)" if v.GetMute() else "")
 
-    @action(Tier.MODIFY, "Set the speaker volume or mute", level="int?:0-100", mute="bool?:true to mute")
-    def volume_set(self, level=None, mute=None):
+    @action(Tier.MODIFY, "Set the speaker volume; also turns it up or down, or mutes", level="int?:0-100", mute="bool?:true to mute",
+            change="int?:how much louder (or quieter, if negative)")
+    def volume_set(self, level=None, mute=None, change=None):
         v = self._volume()
+        if change is not None:
+            level = round(v.GetMasterVolumeLevelScalar() * 100) + change
         if level is not None:
             v.SetMasterVolumeLevelScalar(max(0, min(100, level)) / 100, None)
         if mute is not None:

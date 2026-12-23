@@ -65,7 +65,8 @@ class VisionAgent(Agent):
             try:
                 reply = await self.llm.chat([{"role": "system", "content": guard_note},
                                              {"role": "user", "content": question}], task="vision",
-                                            images=[base64.b64encode(buffer.getvalue()).decode()])
+                                            images=[base64.b64encode(buffer.getvalue()).decode()],
+                                            only=None if self.cfg["vision"]["cloud"] else ("ollama",))
                 return reply.content
             except Exception as e:
                 self.bus.publish("error", {"message": f"vision model failed, using OCR: {e}"}, self.name)

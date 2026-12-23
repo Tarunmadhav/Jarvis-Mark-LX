@@ -1,24 +1,64 @@
-// Full-screen background: particle field, drifting wireframe geometry and the arc-reactor orb.
+// The room: an arc reactor with depth, a particle shell that moves with the voice, and a grid floor. Bloom makes it glow.
 import { useEffect, useRef } from 'react'
 import * as THREE from 'three'
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js'
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js'
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js'
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js'
 
-const CYAN = 0x39d5ff
+export const ACCENT = { jarvis: '#48dbff', friday: '#ffa04d' }
+const ALARM = new THREE.Color('#ff4747')
+const ARMOUR = new THREE.Color('#7a0a1b')
+const GOLD = new THREE.Color('#f2b544')
 
-function glow(color) {
-  const c = document.createElement('canvas')
-  c.width = c.height = 128
-  const g = c.getContext('2d')
-  const fade = g.createRadialGradient(64, 64, 0, 64, 64, 64)
-  fade.addColorStop(0, 'rgba(255,255,255,1)')
-  fade.addColorStop(0.2, color)
-  fade.addColorStop(1, 'rgba(0,0,0,0)')
-  g.fillStyle = fade
-  g.fillRect(0, 0, 128, 128)
-  return new THREE.CanvasTexture(c)
-}
+const CORE_VERTEX = `
+  uniform float uTime, uEnergy; varying vec3 vNormal, vView; varying float vWave;
+  void main() {
+    float wave = sin(position.x * 5.0 + uTime * 2.1) * sin(position.y * 6.0 - uTime * 1.7) * sin(position.z * 5.0 + uTime * 1.3);
+    vWave = wave;
+    vec3 p = position + normal * wave * (0.03 + uEnergy * 0.32);
+    vec4 view = modelViewMatrix * vec4(p, 1.0);
+    vNormal = normalize(normalMatrix * normal); vView = normalize(-view.xyz);
+    gl_Position = projectionMatrix * view;
+  }`
+const CORE_FRAGMENT = `
+  uniform vec3 uColor; uniform float uEnergy; varying vec3 vNormal, vView; varying float vWave;
+  void main() {
+    float facing = max(dot(vNormal, vView), 0.0);
+    vec3 hot = mix(uColor, vec3(1.0), 0.75);
+    vec3 color = mix(uColor * 0.9, hot, pow(facing, 2.5)) * (0.75 + uEnergy * 0.9) + uColor * smoothstep(0.1, 0.6, vWave) * 0.8;
+    gl_FragColor = vec4(color, 1.0);
+  }`
+const SHELL_VERTEX = `
+  uniform float uTime, uEnergy, uTight, uSize; attribute float aSeed; varying float vFade;
+  void main() {
+    float swell = sin(aSeed * 40.0 + uTime * 1.6) * 0.12 + sin(position.y * 3.0 + uTime * 2.4) * uEnergy * 0.55;
+    vec3 p = position * (1.0 + swell) * uTight;
+    float turn = uTime * (0.06 + aSeed * 0.05);
+    p.xz = mat2(cos(turn), -sin(turn), sin(turn), cos(turn)) * p.xz;
+    vec4 view = modelViewMatrix * vec4(p, 1.0);
+    vFade = 0.35 + 0.65 * aSeed;
+    gl_PointSize = uSize * (0.6 + aSeed) * (12.0 / -view.z);
+    gl_Position = projectionMatrix * view;
+  }`
+const SHELL_FRAGMENT = `
+  uniform vec3 uColor; uniform float uEnergy; varying float vFade;
+  void main() {
+    float d = length(gl_PointCoord - 0.5);
+    if (d > 0.5) discard;
+    gl_FragColor = vec4(uColor * (0.7 + uEnergy), smoothstep(0.5, 0.0, d) * vFade * 0.75);
+  }`
+const FLOOR_FRAGMENT = `
+  uniform vec3 uColor; uniform float uTime; varying vec2 vUv;
+  void main() {
+    vec2 cell = vUv * vec2(60.0, 60.0) + vec2(0.0, uTime * 0.25);
+    vec2 line = abs(fract(cell - 0.5) - 0.5) / fwidth(cell);
+    float grid = 1.0 - min(min(line.x, line.y), 1.0);
+    float fade = smoothstep(0.5, 0.05, distance(vUv, vec2(0.5)));
+    gl_FragColor = vec4(uColor, grid * fade * 0.17);
+  }`
 
-const additive = (opacity, color = CYAN) =>
-  ({ color, transparent: true, opacity, blending: THREE.AdditiveBlending, depthWrite: false })
+const glass = (color, opacity) => new THREE.MeshBasicMaterial({ color, transparent: true, opacity, blending: THREE.AdditiveBlending, depthWrite: false })
 
 export default function Scene({ live, performanceMode }) {
   const mount = useRef(null)
@@ -27,62 +67,140 @@ export default function Scene({ live, performanceMode }) {
     const host = mount.current
     let renderer
     try {
-      renderer = new THREE.WebGLRenderer({ antialias: !performanceMode, alpha: true, powerPreference: 'high-performance' })
+      renderer = new THREE.WebGLRenderer({ antialias: performanceMode, powerPreference: 'high-performance' })
     } catch {
       return undefined // no WebGL: the HUD still works over the plain background
     }
-    renderer.setPixelRatio(performanceMode ? 1 : Math.min(window.devicePixelRatio, 2))
+    renderer.setPixelRatio(performanceMode ? 1 : Math.min(window.devicePixelRatio, 1.5))
     host.appendChild(renderer.domElement)
     const scene = new THREE.Scene()
-    const camera = new THREE.PerspectiveCamera(55, 1, 0.1, 200)
-    camera.position.z = 14
+    scene.background = new THREE.Color('#07050b')
+    scene.fog = new THREE.Fog('#07050b', 14, 42)
+    const camera = new THREE.PerspectiveCamera(50, 1, 0.1, 120)
 
-    // orb: core, halo, segmented rings and spokes
+    const accent = new THREE.Color(ACCENT.jarvis)
+    const uniforms = { uTime: { value: 0 }, uEnergy: { value: 0 }, uColor: { value: accent }, uTight: { value: 1 }, uSize: { value: 2.4 } }
+    const tinted = [] // materials that follow the accent colour
+    const tint = (opacity) => {
+      const material = glass(accent.clone(), opacity)
+      tinted.push(material)
+      return material
+    }
+
     const orb = new THREE.Group()
-    const core = new THREE.Mesh(new THREE.SphereGeometry(0.75, 32, 32), new THREE.MeshBasicMaterial(additive(0.9, 0xbdf3ff)))
-    const halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: glow('rgba(57,213,255,0.55)'), ...additive(0.9, 0xffffff) }))
-    halo.scale.setScalar(6)
-    orb.add(core, halo)
-    const rings = [[1.25, 0.05, 12, 0.72], [1.75, 0.02, 3, 0.9], [2.2, 0.09, 24, 0.55], [2.75, 0.015, 5, 0.8]]
-      .map(([radius, tube, segments, fill]) => {
-        const ring = new THREE.Group()
-        for (let i = 0; i < segments; i++) {
-          const arc = new THREE.Mesh(new THREE.TorusGeometry(radius, tube, 8, 48, (Math.PI * 2 * fill) / segments),
-            new THREE.MeshBasicMaterial(additive(0.75)))
-          arc.rotation.z = (i / segments) * Math.PI * 2
-          ring.add(arc)
-        }
-        orb.add(ring)
-        return ring
-      })
     scene.add(orb)
+    orb.add(new THREE.Mesh(new THREE.SphereGeometry(0.82, 64, 48),
+      new THREE.ShaderMaterial({ uniforms, vertexShader: CORE_VERTEX, fragmentShader: CORE_FRAGMENT })))
 
-    const drifting = []
-    let particles
-    if (!performanceMode) {
-      const count = 1800
-      const positions = new Float32Array(count * 3)
-      for (let i = 0; i < count; i++) {
-        positions.set([(Math.random() - 0.5) * 50, (Math.random() - 0.5) * 30, (Math.random() - 0.5) * 30 - 4], i * 3)
+    // the reactor: ten coils in a housing, tilted back a little so it reads as a solid thing
+    const reactor = new THREE.Group()
+    const coil = new THREE.BoxGeometry(0.62, 0.34, 0.42)
+    const edges = new THREE.EdgesGeometry(coil)
+    const coils = []
+    for (let i = 0; i < 10; i++) {
+      const a = (i / 10) * Math.PI * 2
+      const block = new THREE.Mesh(coil, tint(0.16))
+      block.position.set(Math.cos(a) * 1.62, Math.sin(a) * 1.62, 0)
+      block.rotation.z = a + Math.PI / 2
+      const line = new THREE.LineSegments(edges, new THREE.LineBasicMaterial({ color: accent, transparent: true, opacity: 0.8 }))
+      tinted.push(line.material)
+      block.add(line)
+      coils.push(block)
+      reactor.add(block)
+    }
+    for (const [radius, tube, opacity] of [[1.24, 0.025, 0.9], [2.02, 0.035, 0.9], [2.12, 0.012, 0.5]]) {
+      reactor.add(new THREE.Mesh(new THREE.TorusGeometry(radius, tube, 8, 128), tint(opacity)))
+    }
+    orb.add(reactor)
+
+    // the iris: eight armour blades that close in when it listens, spin while it works and kick out with the voice
+    const blade = new THREE.Shape()
+    blade.absarc(0, 0, 3.05, 0.05, 0.62, false)
+    blade.absarc(0, 0, 2.36, 0.74, 0.17, true)
+    blade.closePath()
+    const plate = new THREE.ExtrudeGeometry(blade, { depth: 0.16, bevelEnabled: false, curveSegments: 14 })
+    const trim = new THREE.EdgesGeometry(plate, 30)
+    const steel = new THREE.MeshBasicMaterial({ color: ARMOUR.clone(), transparent: true, opacity: 0.88 })
+    const gold = new THREE.LineBasicMaterial({ color: GOLD.clone(), transparent: true, opacity: 0.95 })
+    const iris = new THREE.Group()
+    const blades = [...Array(8)].map((_, i) => {
+      const hinge = new THREE.Group()
+      hinge.rotation.z = (i / 8) * Math.PI * 2
+      const b = new THREE.Mesh(plate, steel)
+      b.add(new THREE.LineSegments(trim, gold))
+      hinge.add(b)
+      iris.add(hinge)
+      return b
+    })
+    orb.add(iris)
+    let shut = 0
+
+    // three gimbal rings with tick marks, each turning on its own axis
+    const rings = [[3.35, 96, [0.5, 0, 0.2]], [3.6, 60, [-0.4, 0.5, 0]], [3.9, 144, [1.25, 0.1, 0]]].map(([radius, ticks, tilt], n) => {
+      const ring = new THREE.Group()
+      ring.add(new THREE.Mesh(new THREE.TorusGeometry(radius, 0.01, 6, 160, Math.PI * (n === 1 ? 1.5 : 2)), tint(0.55)))
+      const marks = new THREE.InstancedMesh(new THREE.BoxGeometry(0.012, 0.13, 0.012), tint(0.7), ticks)
+      const at = new THREE.Object3D()
+      for (let i = 0; i < ticks; i++) {
+        const a = (i / ticks) * Math.PI * 2
+        const long = i % 6 === 0 ? 1.9 : 1
+        at.position.set(Math.cos(a) * (radius + 0.09 * long), Math.sin(a) * (radius + 0.09 * long), 0)
+        at.rotation.z = a - Math.PI / 2
+        at.scale.set(1, long, 1)
+        at.updateMatrix()
+        marks.setMatrixAt(i, at.matrix)
       }
-      const geometry = new THREE.BufferGeometry()
-      geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3))
-      particles = new THREE.Points(geometry, new THREE.PointsMaterial({ size: 0.06, ...additive(0.6) }))
-      scene.add(particles)
-      const shapes = [new THREE.IcosahedronGeometry(1.6, 0), new THREE.OctahedronGeometry(1.2, 0),
-        new THREE.TorusKnotGeometry(0.9, 0.25, 48, 6), new THREE.DodecahedronGeometry(1.3, 0)]
-      const spots = [[-10, 4, -6], [10, -3, -5], [-8, -5, -8], [9, 5, -9]]
-      shapes.forEach((shape, i) => {
-        const mesh = new THREE.LineSegments(new THREE.WireframeGeometry(shape), new THREE.LineBasicMaterial(additive(0.18)))
-        mesh.position.set(...spots[i])
-        drifting.push(mesh)
-        scene.add(mesh)
-      })
+      ring.add(marks)
+      ring.rotation.set(...tilt)
+      orb.add(ring)
+      return ring
+    })
+
+    const wave = new THREE.Mesh(new THREE.RingGeometry(0.97, 1, 128), tint(0))
+    orb.add(wave)
+
+    if (!performanceMode) {
+      const count = 3200
+      const place = new Float32Array(count * 3)
+      const seed = new Float32Array(count)
+      for (let i = 0; i < count; i++) {
+        const y = 1 - (2 * (i + 0.5)) / count
+        const r = Math.sqrt(1 - y * y)
+        const radius = 4.1 + Math.random() * 0.5
+        place.set([Math.cos(i * 2.39996) * r * radius, y * radius, Math.sin(i * 2.39996) * r * radius], i * 3)
+        seed[i] = Math.random()
+      }
+      const shell = new THREE.BufferGeometry()
+      shell.setAttribute('position', new THREE.BufferAttribute(place, 3))
+      shell.setAttribute('aSeed', new THREE.BufferAttribute(seed, 1))
+      orb.add(new THREE.Points(shell, new THREE.ShaderMaterial({ uniforms, vertexShader: SHELL_VERTEX, fragmentShader: SHELL_FRAGMENT,
+        transparent: true, depthWrite: false, blending: THREE.AdditiveBlending })))
+      const dust = new Float32Array(700 * 3).map((_, i) => (i % 3 === 2 ? Math.random() * 36 - 32 : (Math.random() - 0.5) * [60, 34][i % 3]))
+      const far = new THREE.BufferGeometry()
+      far.setAttribute('position', new THREE.BufferAttribute(dust, 3))
+      const motes = new THREE.PointsMaterial({ size: 0.05, color: accent, transparent: true, opacity: 0.5, depthWrite: false })
+      tinted.push(motes)
+      scene.add(new THREE.Points(far, motes))
+    }
+    const floor = new THREE.Mesh(new THREE.PlaneGeometry(90, 90), new THREE.ShaderMaterial({ uniforms, transparent: true, depthWrite: false,
+      vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+      fragmentShader: FLOOR_FRAGMENT }))
+    floor.rotation.x = -Math.PI / 2
+    floor.position.y = -6
+    scene.add(floor)
+
+    let composer
+    if (!performanceMode) {
+      composer = new EffectComposer(renderer)
+      composer.addPass(new RenderPass(scene, camera))
+      composer.addPass(new UnrealBloomPass(new THREE.Vector2(512, 512), 0.5, 0.35, 0.28))
+      composer.addPass(new OutputPass())
     }
 
     const resize = () => {
       const { clientWidth: w, clientHeight: h } = host
       renderer.setSize(w, h)
+      composer?.setSize(w, h)
       camera.aspect = w / Math.max(h, 1)
       camera.updateProjectionMatrix()
     }
@@ -90,40 +208,93 @@ export default function Scene({ live, performanceMode }) {
     observer.observe(host)
     resize()
 
+    const look = { x: 0, y: 0 }
+    const move = (e) => {
+      look.x = e.clientX / window.innerWidth - 0.5
+      look.y = e.clientY / window.innerHeight - 0.5
+    }
+    window.addEventListener('pointermove', move)
+    const calm = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+
     let frame
     let energy = 0
+    let spin = 0
+    let back = 0
+    let pulse = live.current.pulse
+    let ripple = 1
     let frames = 0
-    let since = performance.now()
-    const clock = new THREE.Clock()
+    let slow = 0
+    let quality = 3 // steps down by itself on a PC that cannot keep up
+    let last = performance.now()
+    let since = last
     const draw = () => {
       frame = requestAnimationFrame(draw)
-      const t = clock.getElapsedTime()
-      const { level, state, busy, halted } = live.current
-      const target = Math.max(level, state === 'speaking' ? 0.35 + 0.25 * Math.abs(Math.sin(t * 9)) : 0,
-        state === 'thinking' || busy ? 0.3 : 0, state === 'listening' ? 0.2 : 0)
-      energy += (target - energy) * 0.15
-      const color = halted ? 0xff4747 : CYAN
-      core.material.color.set(halted ? 0xff8a8a : 0xbdf3ff)
-      halo.material.color.set(halted ? 0xff5555 : 0xffffff)
-      core.scale.setScalar(1 + energy * 0.7 + Math.sin(t * 2) * 0.04)
-      halo.scale.setScalar(5.5 + energy * 5)
-      rings.forEach((ring, i) => {
-        ring.rotation.z = (i % 2 ? -1 : 1) * t * (0.15 + i * 0.07 + energy)
-        ring.rotation.x = Math.sin(t * 0.3 + i) * 0.25
-        ring.children.forEach((arc) => arc.material.color.set(color))
+      const now = performance.now()
+      const dt = Math.min(0.05, (now - last) / 1000)
+      last = now
+      const { level, speech, state, busy, halted, persona, stage } = live.current
+      const thinking = state === 'thinking' || busy
+      const target = halted ? 0.05 : Math.max(state === 'speaking' ? 0.12 + speech : 0, state === 'listening' ? 0.12 + level : 0, thinking ? 0.22 : 0.05)
+      energy += (target - energy) * Math.min(1, dt * 12)
+      const pace = halted ? 0 : calm ? 0.15 : 0.35 + energy * 1.6 + (thinking ? 1.8 : 0)
+      spin += dt * pace
+      uniforms.uTime.value += dt * (halted ? 0.1 : calm ? 0.3 : 1)
+      uniforms.uEnergy.value = energy
+      uniforms.uTight.value += ((state === 'listening' ? 0.84 : 1) - uniforms.uTight.value) * Math.min(1, dt * 5)
+      accent.lerp(halted ? ALARM : new THREE.Color(ACCENT[persona] || ACCENT.jarvis), Math.min(1, dt * 3))
+      tinted.forEach((m) => m.color.copy(accent))
+
+      reactor.rotation.set(Math.sin(spin * 0.4) * 0.22, Math.cos(spin * 0.33) * 0.28, spin * 0.25)
+      coils.forEach((c, i) => {
+        const lit = thinking ? Math.max(0, Math.sin(spin * 3 - (i / 10) * Math.PI * 2)) : 0.25 + energy
+        c.material.opacity = 0.1 + lit * 0.55
+        c.scale.z = 1 + lit * 0.5
       })
-      drifting.forEach((mesh, i) => {
-        mesh.rotation.x = t * 0.08 * (i + 1)
-        mesh.rotation.y = t * 0.06
-        mesh.position.y += Math.sin(t * 0.4 + i) * 0.003
+      shut += ((state === 'listening' ? 1 : 0) - shut) * Math.min(1, dt * 9)
+      steel.color.lerp(halted ? ALARM : ARMOUR, Math.min(1, dt * 3))
+      iris.rotation.set(Math.sin(spin * 0.4) * 0.12, Math.cos(spin * 0.33) * 0.16, -spin * 0.42)
+      blades.forEach((b, i) => {
+        const kick = state === 'speaking' ? speech * 0.7 * (0.5 + 0.5 * Math.sin(uniforms.uTime.value * 9 + i * 2.4)) : thinking ? 0.12 + 0.12 * Math.sin(spin * 4 + i * 0.8) : 0.05
+        const out = kick - shut * 0.24
+        b.position.set(Math.cos(0.36) * out, Math.sin(0.36) * out, 0)
+        b.rotation.z = shut * 0.3
       })
-      if (particles) particles.rotation.y = t * 0.012
-      renderer.render(scene, camera)
+      rings[0].rotation.z = spin * 0.5
+      rings[1].rotation.y = 0.5 + spin * 0.36
+      rings[2].rotation.x = 1.25 + Math.sin(spin * 0.22) * 0.4
+      rings[2].rotation.z = -spin * 0.2
+
+      if (pulse !== live.current.pulse) { // woken up, or an alert: one ripple outwards
+        pulse = live.current.pulse
+        ripple = 0
+      }
+      ripple = Math.min(1, ripple + dt * 1.1)
+      wave.scale.setScalar(1 + ripple * 9)
+      wave.material.opacity = (1 - ripple) ** 2 * 0.9
+
+      back += ((stage ? 1 : 0) - back) * Math.min(1, dt * 3) // make room when something is on the stage
+      orb.position.set(0, 1.9 + back * 2.6, -back * 9)
+      camera.position.set(camera.position.x + (look.x * 1.6 - camera.position.x) * 0.05, camera.position.y + (-look.y * 1.1 - camera.position.y) * 0.05, 13.5)
+      camera.lookAt(0, 0, 0)
+      if (composer && quality > 1) composer.render()
+      else renderer.render(scene, camera)
       frames += 1
-      if (performance.now() - since > 1000) {
-        document.documentElement.dataset.fps = String(frames)
+      if (now - since > 1000) {
+        const fps = Math.round((frames * 1000) / (now - since))
+        document.documentElement.dataset.fps = String(fps)
+        slow = fps < 50 && now - since < 1500 && !document.hidden ? slow + 1 : 0 // a longer gap means the window was asleep
+        if (slow >= 4 && quality > 1) {
+          quality -= 1
+          slow = 0
+          if (quality === 2) {
+            document.documentElement.dataset.lite = 'on' // the frosted glass is the costliest part
+            renderer.setPixelRatio(1)
+            composer?.setPixelRatio(1)
+            resize()
+          }
+        }
         frames = 0
-        since = performance.now()
+        since = now
       }
     }
     draw()
@@ -131,11 +302,12 @@ export default function Scene({ live, performanceMode }) {
     return () => {
       cancelAnimationFrame(frame)
       observer.disconnect()
+      window.removeEventListener('pointermove', move)
       scene.traverse((o) => {
         o.geometry?.dispose()
-        o.material?.map?.dispose()
         o.material?.dispose()
       })
+      composer?.dispose()
       renderer.dispose()
       renderer.domElement.remove()
     }

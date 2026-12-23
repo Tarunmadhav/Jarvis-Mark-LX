@@ -1,7 +1,9 @@
 """Loopback-only HTTP + WebSocket server for the HUD. A random token guards the socket."""
 import asyncio
 import json
+import re
 import secrets
+from urllib.parse import urlsplit
 
 from aiohttp import WSMsgType, web
 
@@ -9,10 +11,30 @@ from . import keys
 from .agents.google import sign_in, why_sign_in_failed
 from .bus import Tier
 from .config import DATA, ROOT, SECRET_NAMES, get_secret
-from .models import VOICES
+from .llm import LABELS
+from .models import fetch
+from .persona import PERSONAS
 from .plain import explain
+from .tts import bench_results
 
-EDITABLE = ("voice", "models", "routes", "permissions", "monitor", "ui", "city", "vision")
+EDITABLE = ("voice", "models", "routes", "permissions", "monitor", "ui", "city", "vision", "persona", "camera", "sentinel", "brief", "home")
+
+
+UI_ACTIONS = {"gestures", "model_open", "diagnostics", "morning_brief", "threat_report", "camera_scan", "face_enroll", "remote_pair", "remote_off",
+              "persona_set", "fix_run", "scene_run", "media_control", "model_use"}
+
+
+def _address(url: str) -> str:
+    """Where an AI service lives. A key must not cross the internet unencrypted."""
+    url = url.strip().rstrip("/").removesuffix("/chat/completions")
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    if parts.scheme not in ("http", "https") or not host or parts.username:
+        raise ValueError("That isn't a web address. It should look like http://localhost:3001/v1")
+    near = host == "localhost" or host.endswith(".local") or re.fullmatch(r"(?:127|10)\.[\d.]+|192\.168\.[\d.]+|172\.(?:1[6-9]|2\d|3[01])\.[\d.]+", host)
+    if parts.scheme == "http" and not near:
+        raise ValueError("Use an address that starts with https, or your key would travel unprotected.")
+    return url
 
 
 def _google_sign_in(client_id: str, client_secret: str) -> tuple[bool, str]:
@@ -43,6 +65,8 @@ class Server:
     async def start(self):
         web_app = web.Application(middlewares=[self._local_only])
         web_app.router.add_get("/ws", self.websocket)
+        web_app.router.add_get("/model/{id}", self.model_file)
+        web_app.router.add_get("/hands.task", self.hand_model)
         dist = ROOT / "ui" / "dist"
         if (dist / "index.html").exists():
 
@@ -51,6 +75,8 @@ class Server:
 
             web_app.router.add_get("/", index)
             web_app.router.add_static("/assets", dist / "assets")
+            if (dist / "mediapipe").is_dir():
+                web_app.router.add_static("/mediapipe", dist / "mediapipe")
         self.runner = web.AppRunner(web_app, access_log=None)
         await self.runner.setup()
         await web.TCPSite(self.runner, "127.0.0.1", self.port).start()
@@ -71,12 +97,26 @@ class Server:
             raise web.HTTPForbidden()
         return await handler(request)
 
-    async def websocket(self, request):
+    def _check(self, request):
         origin = request.headers.get("Origin")
         if origin and origin != f"http://{request.host}":
             raise web.HTTPForbidden()
         if not secrets.compare_digest(request.query.get("token", "").encode(), self.token.encode()):
             raise web.HTTPForbidden()
+
+    async def model_file(self, request):
+        """Only ever the one 3D model JARVIS has open; the page cannot name a file."""
+        self._check(request)
+        if not self.app.lab.model:
+            raise web.HTTPNotFound()
+        return web.FileResponse(self.app.lab.model, headers={"Content-Type": "application/octet-stream", "Cache-Control": "no-store"})
+
+    async def hand_model(self, request):
+        self._check(request)
+        return web.FileResponse(await asyncio.to_thread(fetch, "models/hand_landmarker.task"), headers={"Content-Type": "application/octet-stream"})
+
+    async def websocket(self, request):
+        self._check(request)
         ws = web.WebSocketResponse(heartbeat=30, max_msg_size=1_000_000)
         await ws.prepare(request)
         self.clients.add(ws)
@@ -107,10 +147,18 @@ class Server:
         return {
             "config": {k: self.cfg[k] for k in EDITABLE},
             "keys": {name: bool(get_secret(name)) for name in SECRET_NAMES},
-            "voices": VOICES,
-            "modify_actions": sorted(s.name for s in self.bus.specs() if s.tier == Tier.MODIFY),
+            "personas": {k: p["name"] for k, p in PERSONAS.items()},
+            "voice_bench": bench_results(),
+            "voice_engine": voice.mouth.name if voice else "",
+            "modify_actions": {s.name: s.desc for s in sorted(self.bus.specs(), key=lambda s: s.desc) if s.tier == Tier.MODIFY and not s.ask},
             "voice_running": voice is not None and voice.state != "off",
+            "remote": {"on": self.cfg["remote"]["enabled"], "paired": bool(self.cfg["remote"]["chat_id"])},
+            "faces": [r["name"] for r in self.bus.db.query("SELECT name FROM faces ORDER BY ts")],
             "providers": {n: self.app.llm.available(n) for n in self.cfg["providers"]},
+            "ai": {"now": self.app.llm.now(), "services": [
+                {"id": n, "label": LABELS[n], "ready": self.app.llm.available(n), "key": p["key"], "saved": bool(get_secret(p["key"])),
+                 "url": p["url"] if n in ("freellmapi", "custom") else "", "model": self.cfg["models"]["quick"].get(n, "")}
+                for n, p in sorted(self.cfg["providers"].items(), key=lambda item: item[0] == "ollama")]},
         }
 
     def audit_rows(self):
@@ -121,7 +169,12 @@ class Server:
         return {
             "agents": [{"name": n, "busy": a.active > 0} for n, a in self.bus.agents.items()],
             "halted": guard.halted,
+            "tasks": self.app.orchestrator.tasks(),
+            "confirm": guard.asking,
             "voice_state": self.app.voice.state if self.app.voice else "off",
+            "mic": bool(self.app.voice and self.app.voice.stream),
+            "camera": {"on": self.app.camera.device is not None, "why": sorted(self.app.camera.users)},
+            "threats": self.app.sentinel.findings[-20:],
             "audit": self.audit_rows(),
             "usage": self.app.llm.usage_totals(),
             "settings": self.settings(),
@@ -133,7 +186,15 @@ class Server:
         if kind == "command":
             self.app.submit(str(data.get("text", ""))[:4000], "text")
         elif kind == "confirm_reply":
+            asking = guard.asking
+            if data.get("always") is True and data.get("approved") is True and asking and asking["id"] == data.get("id") and asking["optional"]:
+                left = [a for a in self.cfg["permissions"]["ask_first"] if a != asking["action"]]
+                self.cfg.update_from({"permissions": {"ask_first": left}})
+                guard.audit("guard", "settings_change", {"no longer asks for": asking["action"]}, Tier.MODIFY, "allowed", "changed in the UI")
+                await self.send(ws, "settings", self.settings())
             guard.answer(str(data.get("id")), data.get("approved") is True)
+        elif kind == "task_stop":  # the button on one task
+            self.app.orchestrator.stop_turns(str(data.get("turn")))
         elif kind == "kill":
             guard.trip("ui button")
         elif kind == "rearm":
@@ -141,6 +202,13 @@ class Server:
         elif kind == "ptt" and self.app.voice:
             self.app.voice.held = lambda: False
             self.app.voice.listen("push to talk")
+        elif kind == "face_wipe":  # the one-click delete; the click is the confirmation
+            result = await asyncio.to_thread(self.app.camera.wipe_faces)
+            guard.audit("camera", "face_delete_all", {}, Tier.DESTRUCTIVE, "approved", result)
+            await self.send(ws, "settings", self.settings())
+        elif kind == "action":  # a HUD button: same Guard, same prompts as a spoken request
+            if data.get("name") in UI_ACTIONS:
+                self.bus.spawn(self.app.direct(data["name"], dict(data.get("args") or {})))
         elif kind == "get_graph":
             await self.send(ws, "graph", await asyncio.to_thread(self.app.memory.graph))
         elif kind == "forget":
@@ -151,18 +219,38 @@ class Server:
             patch = {k: v for k, v in data.items() if k in EDITABLE}
             allowed = set(self.settings()["modify_actions"])
             if "permissions" in patch:
-                chosen = patch["permissions"].get("auto_modify")
+                chosen = patch["permissions"].get("ask_first")
                 if chosen is not None:
-                    patch["permissions"]["auto_modify"] = [a for a in chosen if a in allowed]
+                    patch["permissions"]["ask_first"] = [a for a in chosen if a in allowed]
             self.cfg.update_from(patch)
             guard.audit("guard", "settings_change", patch, Tier.MODIFY, "allowed", "changed in the UI")
             await self.send(ws, "settings", self.settings())
         elif kind == "set_key":  # in the background: the kill button and approvals must stay responsive
             name, value = str(data.get("name")), str(data.get("value", "")).strip()
             self.bus.spawn(self._report(ws, name, keys.test_and_save, self.cfg, name, value), guard_exempt=True)
+        elif kind == "set_service":  # the two whose address is up to the user
+            name, url, model = str(data.get("id")), str(data.get("url", "")), str(data.get("model", "")).strip()[:120]
+            if name not in ("freellmapi", "custom"):
+                raise ValueError("That service has a fixed address.")
+            patch = {"providers": {name: {"url": _address(url) if url.strip() else ""}}}
+            if model:
+                patch["models"] = {"quick": {name: model}, "plan": {name: model}}
+            self.cfg.update_from(patch)
+            guard.audit("guard", "settings_change", patch, Tier.MODIFY, "allowed", "changed in the UI")
+            await self.send(ws, "settings", self.settings())
+        elif kind == "get_models":  # what the chosen service offers, for the list on screen
+            self.bus.spawn(self._models(ws, str(data.get("id"))), guard_exempt=True)
         elif kind == "google_sign_in":
             client = (str(data.get("client_id", "")).strip(), str(data.get("client_secret", "")).strip())
             self.bus.spawn(self._report(ws, "GOOGLE", _google_sign_in, *client), guard_exempt=True)
+
+    async def _models(self, ws, name):
+        try:
+            models = await self.app.llm.offers(name) if self.app.llm.available(name) else []
+        except Exception as e:
+            models = []
+            await self.send(ws, "error", {"message": f"I couldn't get the list of models. {explain(e)}"})
+        await self.send(ws, "models", {"id": name, "models": sorted(models)[:300]})
 
     async def _report(self, ws, name, work, *args):
         ok, detail = await asyncio.to_thread(work, *args)

@@ -9,17 +9,19 @@ import uuid
 
 import psutil
 
-from .bus import Agent, Denied, Message, Tier, action
+from .bus import ActionError, Agent, Context, Denied, Message, Tier, action
 from .config import DATA, ROOT, redact
 
-APPROVE = {"confirm", "yes", "approve", "approved", "yes confirm", "confirm it", "yes do it", "do it"}
-APPROVE_STRICT = {"confirm", "yes confirm", "confirm it"}  # what a DESTRUCTIVE action needs by voice
-# Too small to be worth a prompt, even after outside content has entered the conversation.
-HARMLESS = {"app_launch", "reminder_add", "volume_set", "brightness_set", "window_focus", "window_arrange", "lock_screen"}
-DENY = {"no", "deny", "denied", "cancel", "stop", "abort", "no cancel", "do not"}
+APPROVE = {"confirm", "yes", "yeah", "yep", "yes please", "please do", "sure", "approve", "approved", "yes confirm", "confirm it",
+           "confirmed", "yes do it", "do it", "go ahead", "yes go ahead", "yeah go ahead", "sure go ahead", "ok go ahead", "okay go ahead",
+           "go for it", "yes go for it", "yeah go for it", "yeah do it", "yes yes", "yeah sure", "yes sure", "yup", "of course", "that is fine",
+           "thats fine", "okay", "ok", "affirmative"}
+DENY = {"no", "nope", "deny", "denied", "cancel", "stop", "abort", "no cancel", "do not", "dont", "no thanks", "no thank you",
+        "never mind", "nevermind", "leave it", "dont do it", "do not do it", "no dont", "no do not", "not now", "no leave it", "no way"}
 
 EXEC_EXT = {".exe", ".bat", ".cmd", ".ps1", ".psm1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".msi",
             ".msix", ".scr", ".com", ".pif", ".lnk", ".url", ".reg", ".hta", ".cpl", ".jar", ".py", ".pyw"}
+PROGRAM = "this looks like part of an installed program, which could stop working"
 _SENSITIVE = re.compile(
     r"(\\\.ssh\\|\\\.gnupg\\|\\\.aws\\|\\\.azure\\|\\\.kube\\|\\\.env(\.|$)|\.(pem|key|pfx|p12|kdbx|ppk)$"
     r"|id_(rsa|ed25519|ecdsa)|credentials?($|\.|\\)|\\login data$|\\cookies$|\.git-credentials|\\\.netrc$"
@@ -54,14 +56,6 @@ def is_sensitive(path: str) -> bool:
     return bool(_SENSITIVE.search(p)) or _within(p, norm_path(str(DATA)))
 
 
-def read_risk(path: str):
-    if is_sensitive(path):
-        return Tier.DESTRUCTIVE, "this file may hold passwords, keys or private JARVIS data"
-    if norm_path(path).startswith("\\\\"):
-        return Tier.MODIFY, "network path"
-    return None
-
-
 def write_risk(*paths: str):
     for path in paths:
         if is_protected(path):
@@ -75,6 +69,45 @@ def write_risk(*paths: str):
     return None
 
 
+def bare(url: str) -> str:
+    return re.sub(r"^https?://(?:www\.)?", "", str(url).strip().lower()).rstrip("/")
+
+
+def carries_data_out(spec, args: dict, ctx) -> bool:
+    """After a stranger's text has been read, a fresh address is the way it could send private data away."""
+    texts = [str(v) for v in args.values() if isinstance(v, str)]
+    if any(t.strip().strip('"').replace("/", "\\").startswith("\\\\") for t in texts):
+        return True  # opening a network share hands over the Windows login
+    if not spec.egress or not (url := bare(args.get("url", ""))):
+        return False
+    known = {bare(u) for u in ctx.urls}
+    return url not in known and url not in ctx.user_text.lower() and not re.fullmatch(r"[\w-]{1,24}\.(?:com|org|net|in|co\.uk|io)", url)
+
+
+def plain_answer(text: str) -> str:
+    words = " ".join(re.sub(r"[^a-z ]", " ", text.lower().replace("'", "")).split())
+    return re.sub(r"^(?:jarvis|friday) | (?:sir|jarvis|friday|please)$", "", words)
+
+
+def is_answer(text: str) -> bool:
+    return plain_answer(text) in APPROVE | DENY
+
+
+def question(spec, args: dict) -> str:
+    """The short question a person hears. The screen shows the exact details."""
+    what, more = spec.desc.split(" (")[0].split(";")[0], ""
+    if spec.name == "file_delete" and isinstance(paths := args["path"], list):
+        if len(paths) > 1:
+            what, more = f"Delete {len(paths)} files or folders", f" and {len(paths) - 1} more"
+        args = {"path": paths[0]}
+    value = next((str(v) for k, v in args.items() if isinstance(v, (str, int)) and str(v).strip()), "")
+    if re.match(r"[a-z]:[\\/]|~", value, re.I):  # nobody wants a whole path read out
+        where = value.replace("/", "\\").rstrip("\\").split("\\")
+        value = f"{where[-1]} in {where[-2]}" if len(where) > 2 else where[-1].replace(":", " drive")
+    joint = " to " if spec.name == "mail_send" else ": "
+    return f"{what}{joint + value[:70] if value else ''}{more}"
+
+
 class Guard(Agent):
     name = "guard"
 
@@ -82,9 +115,10 @@ class Guard(Agent):
         super().__init__(bus)
         bus.guard = self
         self.halted = False
-        self.action_lock = asyncio.Lock()
+        self.hands_lock = asyncio.Lock()  # held by an open question, and by anything that can click or type
         self.confirm_lock = asyncio.Lock()
-        self.pending: dict[str, tuple[asyncio.Future, Tier]] = {}
+        self.pending: dict[str, tuple[asyncio.Future, Context | None]] = {}
+        self.asking: dict | None = None  # the question on screen, for a HUD that opens in the middle of it
         self.procs: set[subprocess.Popen] = set()
         self.on_halt: list = []  # thread-safe callbacks: stop speech, release keys
 
@@ -94,6 +128,14 @@ class Guard(Agent):
         if reply.type != "response":
             raise Denied(reply.payload["error"])
         return Tier(reply.payload["result"])
+
+    async def recheck(self, spec, args, tier, ctx) -> None:
+        """Just before it runs: things may have changed while it waited for a yes or for its turn."""
+        self.check_halted()
+        if ctx and ctx.stopped:
+            raise Denied("you stopped this")
+        if (await asyncio.to_thread(self.assess, spec, args))[0] > tier:
+            raise ActionError("something changed while I was waiting, so this needs another look")
 
     def assess(self, spec, args: dict) -> tuple[Tier, str]:
         check = spec.escalate
@@ -113,31 +155,36 @@ class Guard(Agent):
             self.audit(requester, action, args, spec.tier, "denied", "kill switch engaged")
             raise Denied("kill switch is engaged; re-arm JARVIS first")
         tier, reason = await asyncio.to_thread(self.assess, spec, args)  # may touch disk or embeddings
-        tainted = bool(ctx and ctx.tainted) and action not in HARMLESS
-        auto = action in self.cfg["permissions"]["auto_modify"]
-        url = args.get("url", "") if isinstance(args, dict) else ""
-        leak = spec.egress and tainted and url not in ctx.urls and url not in ctx.user_text
+        leak = bool(ctx and ctx.tainted) and carries_data_out(spec, args, ctx)
         if leak:
-            reason = "a new web address, requested after reading outside content, could carry your data out"
-        if tier == Tier.DESTRUCTIVE or leak or (tier == Tier.MODIFY and (tainted or not auto)):
-            if tainted and not reason:
-                reason = "requested after reading outside content (web, file, mail or screen)"
-            if not await self.confirm(spec, args, tier, reason):
+            reason = "it was asked for after reading outside content, and this address could carry your data out"
+        around = bool(ctx and ctx.refused and spec.tier != Tier.READ)  # a model may look for another way round a "no"
+        if tier == Tier.DESTRUCTIVE or spec.ask or leak or around or action in self.cfg["permissions"]["ask_first"]:
+            if ctx and ctx.tainted and not reason:
+                reason = "asked for after reading outside content (web, file, mail, camera or screen)"
+            optional = not (tier == Tier.DESTRUCTIVE or spec.ask or leak or around)  # asked only because the user ticked it
+            if not await self.confirm(spec, args, tier, reason, ctx, optional):
+                if ctx:
+                    ctx.refused = True
                 self.audit(requester, action, args, tier, "denied", "not approved")
                 raise Denied(f"the user did not approve {action}")
         if self.halted:
             raise Denied("kill switch is engaged")
         return int(tier)
 
-    async def confirm(self, spec, args, tier, reason) -> bool:
-        async with self.confirm_lock:
+    async def confirm(self, spec, args, tier, reason, ctx=None, optional=False) -> bool:
+        async with self.confirm_lock, self.hands_lock:
+            if self.halted or ctx and ctx.stopped:  # called off while it was waiting to ask
+                return False
             cid = uuid.uuid4().hex[:8]
             future = asyncio.get_running_loop().create_future()
-            self.pending[cid] = (future, tier)
+            self.pending[cid] = (future, ctx)
             detail = redact(json.dumps(args, default=str, ensure_ascii=False))[:2000]
             timeout = self.cfg["permissions"]["confirm_timeout"]
-            self.bus.publish("confirm", {"id": cid, "action": spec.name, "desc": spec.desc, "args": args,
-                             "detail": detail, "tier": tier.name, "reason": reason, "timeout": timeout}, self.name)
+            self.asking = {"id": cid, "action": spec.name, "desc": spec.desc, "args": args,
+                             "detail": detail, "tier": tier.name, "reason": reason, "timeout": timeout, "source": ctx.source if ctx else "",
+                             "request": ctx.user_text[:120] if ctx else "", "question": question(spec, args), "optional": optional, "until": time.time() + timeout}
+            self.bus.publish("confirm", self.asking, self.name)
             approved = False
             try:
                 approved = await asyncio.wait_for(future, timeout)
@@ -145,6 +192,7 @@ class Guard(Agent):
                 pass
             finally:
                 self.pending.pop(cid, None)
+                self.asking = None
                 self.bus.publish("confirm_done", {"id": cid, "approved": approved}, self.name)
             return approved
 
@@ -152,12 +200,18 @@ class Guard(Agent):
         if cid in self.pending and not self.pending[cid][0].done():
             self.pending[cid][0].set_result(bool(approved) and not self.halted)
 
-    def answer_text(self, text: str, voice: bool = False) -> bool:
-        """Treat a whole utterance as the reply to a pending prompt. Anything else is ignored."""
-        words = " ".join(re.sub(r"[^a-z ]", " ", text.lower()).split()).removeprefix("jarvis ")
-        for cid, (_, tier) in list(self.pending.items()):
-            strict = voice and tier == Tier.DESTRUCTIVE
-            if words in (APPROVE_STRICT if strict else APPROVE):
+    def drop(self, ctx: Context) -> None:
+        """This request was called off: it may not ask or change anything any more."""
+        ctx.stopped = True
+        for cid, (_, owner) in list(self.pending.items()):
+            if owner is ctx:
+                self.answer(cid, False)
+
+    def answer_text(self, text: str, cid: str = "") -> bool:
+        """Treat a whole utterance as the reply to the open question (to `cid` alone, if given). Anything else is not an answer."""
+        words = plain_answer(text)
+        for cid in [cid] if cid else list(self.pending):
+            if words in APPROVE:
                 self.answer(cid, True)
                 return True
             if words in DENY:
