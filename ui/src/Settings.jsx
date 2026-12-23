@@ -170,7 +170,18 @@ export default function Settings({ settings, start, note, models, keyResult, sen
           </>}
           {tab === 'Permissions' && <>
             <p className="hint">I always ask before deleting, sending mail, installing apps, running commands, touching system settings, using face
-              recognition, controlling your home, or pairing a phone. For everything below, you decide.</p>
+              recognition, controlling your home, or pairing a phone, unless you tell me: "you have my permission". For everything below, you decide.</p>
+            {draft.permissions.granted.length > 0 && <fieldset>
+              <legend>You said I always have permission for</legend>
+              <ul className="asks">
+                {draft.permissions.granted.map((name) => (
+                  <li key={name}>
+                    <span>{settings.granted_actions[name] ?? name}</span>
+                    <button onClick={() => set('permissions', 'granted', draft.permissions.granted.filter((n) => n !== name))}>Ask me again</button>
+                  </li>
+                ))}
+              </ul>
+            </fieldset>}
             <button className="everyday primary" disabled={!askFirst.size} onClick={() => set('permissions', 'ask_first', [])}>
               {askFirst.size ? `Just do all of these without asking (${askFirst.size} ask first now)` : 'I do all of these without asking'}</button>
             <ul className="asks">

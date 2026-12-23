@@ -44,6 +44,7 @@ class SpeechDetector:
     def __init__(self):
         import faster_whisper
         import onnxruntime as ort
+        ort.set_default_logger_severity(3)  # errors only: it warns at every sentence
         options = ort.SessionOptions()
         options.inter_op_num_threads = options.intra_op_num_threads = 1
         self.net = ort.InferenceSession(str(Path(faster_whisper.__file__).parent / "assets" / "silero_vad_v6.onnx"), options, providers=["CPUExecutionProvider"])

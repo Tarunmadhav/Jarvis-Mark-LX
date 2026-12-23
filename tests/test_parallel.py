@@ -461,7 +461,7 @@ def test_the_parts_of_a_request():
 def test_a_failed_look_up_that_was_worked_around_is_not_mentioned_but_a_failed_change_is(make, monkeypatch):
     def script(tool, **args):
         return [Reply(tool_calls=[call(tool, **args)]), Reply(tool_calls=[call("system_status")]), Reply(content="It is fine.")]
-    llm = Desk(look_up=script("pc_look", command="x"), change=script("file_create", path="Desktop\\\\a.txt"))
+    llm = Desk(look_up=script("pc_look", command="x"), change=script("file_create", path="Desktop\\\\a.txt"), up_yet=[Reply(content="It is fine.")])  # the last one answers "don't give up yet"
 
     async def go():
         async with make(llm=llm) as h:

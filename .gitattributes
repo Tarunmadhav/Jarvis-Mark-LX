@@ -1,0 +1,2 @@
+# Windows loses its place in a batch file without these line endings, also in a copy downloaded from GitHub.
+*.bat text eol=crlf

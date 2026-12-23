@@ -2,16 +2,21 @@
 import asyncio
 import json
 import os
+import subprocess
+import sys
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 from conftest import config_module, run
 
 from jarvis.agents.files import document_text, resolve
 from jarvis.agents.orchestrator import fast_intent
-from jarvis.agents.research import check_public, html_to_text
+from jarvis.agents.research import ResearchAgent, check_public, html_to_text
 from jarvis.agents.system import best_app
 from jarvis.bus import ActionError, Denied
+from jarvis.config import ROOT
 from jarvis.hotkeys import parse
 from jarvis.llm import Reply
 
@@ -212,11 +217,17 @@ def test_automation_reminders_and_routines(make):
     run(go())
 
 
-def test_research_refuses_local_addresses_and_strips_scripts():
+def test_research_refuses_local_addresses_and_strips_scripts(monkeypatch):
     for url in ("http://127.0.0.1:8765/", "http://localhost/", "http://192.168.0.1/", "file:///c:/x",
                 "http://169.254.169.254/latest"):
         with pytest.raises(ActionError):
             check_public(url)
+    with HTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler) as inside:  # a name that is public when checked and local when used
+        threading.Thread(target=inside.handle_request, daemon=True).start()
+        monkeypatch.setattr("jarvis.agents.research.check_public", lambda url: None)
+        monkeypatch.setattr("jarvis.agents.research.getproxies", dict)
+        with pytest.raises(ActionError, match="private or local"):
+            ResearchAgent.web_read(None, f"http://127.0.0.1:{inside.server_port}/")
     assert html_to_text("<script>bad()</script><p>Hi <b>there</b></p>") == "Hi there"
 
 
@@ -401,3 +412,35 @@ def test_an_invented_forecast_counts_as_a_reading_but_plain_knowledge_does_not()
         assert READING.search(lie), lie
     for fact in ("Water boils at 100 degrees.", "That's 62.6 degrees Fahrenheit.", "Today is Wednesday, 23 December.", "Goa averages 33 degrees in May."):
         assert not READING.search(fact), fact
+
+
+def test_windows_of_programs_in_its_own_folder_are_off_limits(monkeypatch):
+    from jarvis.agents import system
+    where = {1: str(ROOT / "jarvis.exe"), 2: r"C:\Windows\notepad.exe", 3: str(ROOT) + "-other\\x.exe"}
+    monkeypatch.setattr(system.win32process, "GetWindowThreadProcessId", lambda hwnd: (0, hwnd))
+    monkeypatch.setattr(system.psutil, "Process", lambda pid: type("P", (), {"exe": lambda self: where[pid]})())
+    assert [system.is_own(hwnd, "Menu") for hwnd in (1, 2, 3)] == [True, False, False]
+
+
+def test_jarvis_exe_can_give_commands_without_blocking_the_libraries():
+    code = """if 1:
+        import asyncio, os, types
+        from jarvis.__main__ import managed
+        async def go():
+            stop, opened = asyncio.Event(), []
+            managed(types.SimpleNamespace(bus=types.SimpleNamespace(subscribe=lambda *a: None)), asyncio.get_running_loop(), stop, lambda: opened.append(1))
+            await asyncio.sleep(0.3)
+            os.fstat(0)  # waits for ever while a thread reads this pipe
+            print("free", flush=True)
+            await stop.wait()
+            print(len(opened), flush=True)
+        asyncio.run(go())"""
+    with subprocess.Popen([sys.executable, "-c", code], cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as p:
+        try:
+            timer = threading.Timer(40, p.kill)
+            timer.start()
+            assert p.stdout.readline().strip() == "free"
+            assert p.communicate("/window\n/quit\n", timeout=20)[0].strip() == "1" and p.returncode == 0
+        finally:
+            timer.cancel()
+            p.kill()

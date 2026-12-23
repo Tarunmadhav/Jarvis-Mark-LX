@@ -34,6 +34,8 @@ class Context:
     user_text: str = ""
     source: str = "text"
     tainted: bool = False
+    granted: bool = False  # the person said "you have my permission" with this request
+    named: set = field(default_factory=set)  # actions that permission covers although something from outside has been read
     refused: bool = False  # the person has said no to something in this request
     stopped: bool = False  # the person called this request off: nothing more may start
     urls: set = field(default_factory=set)

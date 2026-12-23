@@ -17,6 +17,8 @@ from ..tts import Mouth
 from .orchestrator import DO, STOP, clean, fast_intent
 
 SENTENCE = re.compile(r"(.+?[.!?][\"')\]]*)(?:\s+|$)", re.S)
+SILENT = 5  # seconds without a single frame; a quiet room still sends frames
+RAMBLE = 25  # words; nobody here ever asked for something in more without saying the name, but films talk like that
 DRAFT, EARLY, LATE, NO_SPEECH, MAX_FRAMES = 3, 5, 14, 75, 250  # frames of 80 ms: 0.24 s, 0.4 s, 1.1 s, 6 s, 20 s
 # What speech recognition writes down when someone says the name with an accent, from a distance, or quickly.
 NAMEISH = re.compile(r"\b(?:jarvis|friday|[jdgctz]h?[aeou]+r?[vwb][ieau]+[sczx]{1,2}e?|travis|javis|jarvi|service)\b", re.I)
@@ -77,6 +79,7 @@ class VoiceAgent(Agent):
         self._last_wake = 0.0
         self._heard_at = 0.0
         self._timing: dict = {}
+        self._lost = False  # no working microphone at the moment
         self._closing = threading.Event()
         self._reset_buffers()
 
@@ -96,11 +99,39 @@ class VoiceAgent(Agent):
         """Load models and open the devices. Blocking; run in a thread. Text mode works without it."""
         self.ears.load()
         self.mouth.load()
-        self.speaker = Speaker(self.cfg["voice"]["output_device"], self._first_sound)
-        self._open_mic()
+        for wait in (3, 10, 20, 0):  # just after Windows starts, the sound devices may not be there yet
+            try:
+                self._open_sound()
+                break
+            except Exception:
+                if not wait or self._closing.wait(wait):
+                    raise
         for target in (self._listen_loop, self._speak_loop):
             threading.Thread(target=target, daemon=True).start()
         self._set("idle")
+
+    def _open_sound(self):
+        """Speaker and microphone, on the devices that are there now."""
+        import sounddevice as sd
+        self._close_mic()
+        if self.speaker:
+            self.speaker.close()  # the object stays, silent, until the new one is there: the voice thread uses it
+        sd._terminate()  # it lists the devices only once, when it starts
+        sd._initialize()
+        self.speaker = Speaker(self.cfg["voice"]["output_device"], self._first_sound)
+        self._open_mic()
+
+    def _find_sound(self):
+        """No sound has come from the microphone for a while: it was unplugged, or the PC slept. Keep looking for one."""
+        try:
+            self._open_sound()
+            self._lost = False
+            if self.bus.guard.halted:  # the kill switch was pressed meanwhile
+                self._close_mic()
+        except Exception as e:
+            if not self._lost:
+                self._emit("error", {"message": "I've lost the microphone or the speaker. I'll keep looking for them.", "detail": repr(e)})
+            self._lost = True
 
     def _open_mic(self):
         import sounddevice as sd
@@ -149,11 +180,15 @@ class VoiceAgent(Agent):
 
     # -- hearing -----------------------------------------------------------------------
     def _listen_loop(self):
-        count = 0
+        count, last = 0, time.monotonic()
         while not self._closing.is_set():
             try:
                 frame = self.frames.get(timeout=0.2)
+                last = time.monotonic()
             except queue.Empty:
+                if (self.stream or self._lost) and not self.bus.guard.halted and time.monotonic() - last > SILENT:
+                    self._find_sound()
+                    last = time.monotonic()
                 continue
             try:
                 count += 1
@@ -301,6 +336,12 @@ class VoiceAgent(Agent):
             asyncio.run_coroutine_threadsafe(self.on_command(command, "voice"), self.bus.loop)
             return
         named = NAMEISH.search(text) or self.score >= 0.97 and why == "wake word"
+        called = "jarvis" in command.lower() or NAMEISH.search(text[:40]) or why == "push to talk" or why == "wake word" and self.score >= 0.97
+        if len(command.split()) > RAMBLE and not called and not DO.match(command):  # a film, or people talking: not even the AI hears it
+            self._emit("overheard", {"words": len(command.split())})
+            self._emit("unsure", {"text": command})
+            self._resume()
+            return
         loose = self.confirming and not (named or why == "push to talk" or fast_intent(text))  # our own voice may have covered the name
         if self.confirming and command:
             if self.answering == self.confirming and self.bus.guard.answer_text(command, self.confirming):

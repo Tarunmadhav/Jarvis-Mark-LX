@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
+from urllib.request import getproxies
 
 import httpx
 
@@ -102,6 +103,9 @@ class ResearchAgent(Agent):
             for _ in range(5):
                 check_public(url)
                 with http.stream("GET", url) as r:
+                    peer = r.extensions["network_stream"].get_extra_info("server_addr")
+                    if peer and not getproxies() and not ipaddress.ip_address(peer[0]).is_global:  # the name was looked up again and now leads here
+                        raise ActionError("that page is on a private or local address")
                     if r.is_redirect:
                         url = urljoin(url, r.headers["location"])
                         continue

@@ -68,3 +68,9 @@ def test_closing_while_another_thread_writes_does_not_crash(tmp_path):
         for t in threads:
             t.join(5)
         assert len(stopped) == 4
+
+
+def test_a_passing_remark_without_a_subject_is_not_kept():
+    from jarvis.agents.orchestrator import ABOUT_ME
+    assert ABOUT_ME.search("I like filter coffee") and ABOUT_ME.search("I like it when you keep it short")
+    assert not ABOUT_ME.search("No, I can't talk, I like that. I don't need that") and not ABOUT_ME.search("I love it")

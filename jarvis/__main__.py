@@ -1,4 +1,4 @@
-"""python -m jarvis [--setup] [--no-voice] [--no-ui]"""
+"""python -m jarvis [--setup] [--no-voice] [--no-ui]. jarvis.exe adds --managed."""
 import argparse
 import asyncio
 import os
@@ -7,7 +7,7 @@ import sys
 import threading
 
 from .app import App
-from .config import DATA, ROOT, Config, full_speed
+from .config import DATA, ROOT, Config, full_speed, redact
 from .hotkeys import Hotkeys
 from .server import Server
 
@@ -44,6 +44,25 @@ def console(app, loop, stop):
     threading.Thread(target=reader, daemon=True).start()
 
 
+def managed(app, loop, stop, open_window):
+    """jarvis.exe is in charge: it sends two commands, and when it goes away JARVIS stops too. The log gets problems only, never what was said."""
+    # Libraries look at the standard input while they load, and Windows lets them wait for ever if a thread is reading it. So move it out of sight.
+    commands = os.fdopen(os.dup(0), encoding="utf-8", errors="replace")
+    with open(os.devnull) as nothing:
+        os.dup2(nothing.fileno(), 0)
+
+    def reader():
+        for line in commands:
+            if line.strip() == "/window":
+                loop.call_soon_threadsafe(open_window)
+            elif line.strip() == "/quit":
+                break
+        loop.call_soon_threadsafe(stop.set)
+
+    app.bus.subscribe("error", lambda _topic, event: print(redact(f"[error] {event['message']} {event.get('detail', '')}")))
+    threading.Thread(target=reader, daemon=True).start()
+
+
 def launch_ui(url: str):
     electron = ROOT / "ui" / "node_modules" / "electron" / "dist" / "electron.exe"
     if not electron.exists() or not (ROOT / "ui" / "dist" / "index.html").exists():
@@ -63,26 +82,36 @@ async def run(cfg, args):
     except OSError:
         print(f"Port {cfg['ui']['port']} is busy. Is JARVIS already running?")
         await app.stop()
-        return 1
-    console(app, loop, stop)
+        return 3  # jarvis.exe knows this number
+    windows = []
+
+    def open_window():
+        """A second window only brings the first one to the front; see main.cjs."""
+        windows.append(launch_ui(server.url))
+
+    if args.managed:
+        managed(app, loop, stop, open_window)
+    else:
+        console(app, loop, stop)
     hotkeys = Hotkeys([(cfg["hotkeys"]["kill"], app.guard.trip),
                        (cfg["voice"]["ptt_hotkey"], app.voice.push_to_talk)])
     hotkeys.start()
     hotkeys.ready.wait(5)
     for problem in hotkeys.failed:
         app.bus.publish("error", {"message": f"hotkey not registered: {problem}"})
-    ui = launch_ui(server.url) if cfg["ui"]["launch"] and not args.no_ui else None
+    if cfg["ui"]["launch"] and not args.no_ui:
+        open_window()
     print("Loading speech and memory models in the background (can take a minute) ...")
     app.bus.spawn(app.preload(voice=cfg["voice"]["enabled"] and not args.no_voice), guard_exempt=True)
     print(f"JARVIS is ready. Type a command, or /quit. Kill switch: {cfg['hotkeys']['kill']}")
-    if args.no_ui:
+    if args.no_ui and not args.managed:  # that one writes to a file, where the token has no business
         print(f"HUD (contains a private token): {server.url}")
     try:
         await stop.wait()
     finally:
         hotkeys.stop()
-        if ui:
-            ui.terminate()
+        for window in filter(None, windows):
+            window.terminate()
         await server.stop()
         await app.stop()
     return 0
@@ -93,6 +122,7 @@ def main():
     parser.add_argument("--setup", action="store_true", help="run the setup wizard")
     parser.add_argument("--no-voice", action="store_true")
     parser.add_argument("--no-ui", action="store_true")
+    parser.add_argument("--managed", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8", errors="replace")

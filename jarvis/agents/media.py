@@ -18,7 +18,8 @@ SITES = {"youtube": "youtube.com", "google": "google.com", "gmail": "mail.google
          "facebook": "facebook.com", "twitter": "x.com", "x": "x.com", "linkedin": "linkedin.com", "github": "github.com",
          "reddit": "reddit.com", "netflix": "netflix.com", "amazon": "amazon.in", "flipkart": "flipkart.com", "spotify": "open.spotify.com",
          "chatgpt": "chatgpt.com", "claude": "claude.ai", "wikipedia": "wikipedia.org", "hotstar": "hotstar.com", "prime video": "primevideo.com",
-         "stack overflow": "stackoverflow.com", "outlook": "outlook.live.com", "onedrive": "onedrive.live.com", "news": "bbc.com/news"}
+         "stack overflow": "stackoverflow.com", "outlook": "outlook.live.com", "onedrive": "onedrive.live.com", "news": "bbc.com/news",
+         "coursera": "coursera.org", "udemy": "udemy.com", "edx": "edx.org", "khan academy": "khanacademy.org"}
 KEYS = {"play": win32con.VK_MEDIA_PLAY_PAUSE, "pause": win32con.VK_MEDIA_PLAY_PAUSE, "toggle": win32con.VK_MEDIA_PLAY_PAUSE,
         "next": win32con.VK_MEDIA_NEXT_TRACK, "previous": win32con.VK_MEDIA_PREV_TRACK, "stop": 0xB2}
 BROWSERS = {"chrome": "chrome.exe", "edge": "msedge.exe", "firefox": "firefox.exe", "brave": "brave.exe"}

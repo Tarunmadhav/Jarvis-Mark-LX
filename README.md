@@ -18,7 +18,20 @@ winget install Python.Python.3.11 OpenJS.NodeJS.LTS   # skip what you already ha
 
 The first run installs everything, builds the screen and starts the setup wizard. The wizard explains each key, tests it with
 a real request and keeps it in the Windows Credential Manager. Every key is optional. Run it again any time with
-`.venv\Scripts\python -m jarvis --setup`.
+`.\start_jarvis.bat --setup`.
+
+### Starting, and staying on
+
+After that first run you have **`jarvis.exe`**. It starts JARVIS without a black window and puts an icon next to the clock:
+
+- **It starts by itself when you sign in to Windows**, without opening the screen. Say "Jarvis" after about a minute.
+- Double-click the icon, or `jarvis.exe`, to open the screen. Closing the screen doesn't stop JARVIS.
+- Right-click the icon for **Start with Windows** (on or off) and **Quit JARVIS**.
+- If JARVIS crashes it is started again, at most three times in ten minutes. What went wrong is in `data\jarvis.log`.
+
+`jarvis.exe` is small and only starts the JARVIS in its own folder, so leave it there. It holds no keys and needs no administrator
+rights. It is built on your PC from `scripts\launcher\jarvis.cs`, so it has no publisher's signature. The first run also makes the
+folder yours: other accounts on the PC can't read or change it. To undo that: `icacls <the folder> /reset`.
 
 ## Talking to it
 
@@ -72,6 +85,18 @@ Give it a new request whenever you like; it doesn't have to finish the last one 
 
 While a question is open JARVIS never clicks or types, so it can't answer its own question. Those jobs wait; the others go on.
 
+### Whole jobs on websites
+
+"Complete this Python course on Coursera", "fill in this form with my details", "find a cheaper flight and take it up to the payment". JARVIS opens a Chrome window
+of its own and works through the job step by step, for hours if need be. You can carry on with something else, and "stop" ends it.
+
+- **One yes per site**, the first time. After that it asks only before it pays, orders, sends, posts, submits, agrees to or deletes something.
+- **Signing in is yours.** It opens an ordinary window; sign in, close it, and JARVIS carries on. It never types passwords, codes or card numbers. The sign-in is kept in `data\browser`; delete that folder to forget it.
+- **Courses:** it plays the videos to the end (silently, unless you say you want to listen), reads, does the practice quizzes, and writes notes in Documents, in the folder Jarvis. Graded tests and assignments are left for you: the certificate says that you passed them.
+- Some sites forbid robots or stop them with a check. JARVIS doesn't trick such checks: it hands you the window. Whether to use it on such a site is your decision, since it's your account.
+- The text of the pages it works on goes to the AI model you use. With "use the local model" it stays here, but long jobs go much less well.
+- To take back a site, remove it under `web` in `data\config.json`.
+
 ## What it asks before doing
 
 It just does everyday things, and it can read anything you ask it to. It asks first, aloud and on screen, for heavy ones.
@@ -97,6 +122,28 @@ A plain "yes" is enough. No answer in 45 seconds means no.
 
 This lowers the risk, it does not remove it. Read a question before you say yes.
 
+### "You have my permission"
+
+Normally it asks. Say that it has permission, and it doesn't:
+
+| Say | What it covers |
+|---|---|
+| "delete the old installers, you have my permission" | That whole task |
+| "you have permission", at a question | That question and the rest of the same task |
+| "you have permission", after a no or a missed question | The task it left alone in the last ten minutes: it does it now |
+| "you have full permission for the next two hours" | Everything, for 12 hours at most. It takes one yes, and the top of the screen shows it the whole time |
+| "you always have permission to open apps" | That kind of thing, for good. It takes one yes, and it is listed in Settings, Permissions |
+| "ask me first again" | Takes all of it back. So does the kill switch, except for what you gave for good |
+
+Only what you say or type yourself counts, never something in a web page, mail or file, and not a message from the phone. "You have permission, but not the photos" is too subtle
+for a safety rule, so then it simply asks.
+
+It still asks, whatever you said, before: commands that delete for good, format, download or switch off protection; anything in Windows' own folders, an installed program or
+a file with passwords; paying, sending or deleting on a website when you didn't mention that; something you didn't mention that comes up after it has read outside text;
+pairing a phone and learning a face.
+
+When something fails it looks again and tries another way before it gives up.
+
 ## AI models
 
 JARVIS works with several AI services at once. It asks the first; if that one is slow to start it also asks the next, and whoever
@@ -121,6 +168,8 @@ fails. A key is only ever sent to its own service, and never over an unprotected
   the text of an email you asked about, and the things it remembers about you that fit the request. Your own keys and passwords in the usual formats are hidden first. The default order is
   NVIDIA, Gemini, Groq, FreeLLMAPI, your own address, OpenRouter, SambaNova, Cohere, then the local model; those without a key are skipped.
   When the first is slow, a second one gets the same request. While the local model is chosen ("use the local model"), no cloud AI is asked at all, not even when it is slow.
+- When someone speaks without saying "Jarvis" while it talks or waits for an answer, a short remark goes to the AI too, to find out whether it was
+  meant for JARVIS. Longer talk, such as a film, stays on this PC and is ignored.
 - Web searches, pages, weather (OpenStreetMap gets the name of the city, Open-Meteo its position), news, YouTube, Google and Telegram, when you use them.
 - Webcam pictures, faces, screenshots, your voice and your memories' search index stay on this PC. Pictures go to a cloud model
   only if you switch that on.
@@ -169,13 +218,14 @@ Close JARVIS before the second one. It opens Calculator for a moment.
 
 | Problem | Try |
 |---|---|
+| It doesn't start, or keeps stopping | Double-click `start_jarvis.bat`: it repairs what is missing and says what is wrong. With `--no-ui` behind it, it runs in that window with all messages visible |
 | It doesn't hear its name | Check the default microphone in Windows. Lower "Wake sensitivity threshold" in Settings, Listening, or hold Ctrl+Alt+J |
 | It wakes by mistake | Raise the same threshold |
 | "No language model answered" | Is Ollama running? Or add a key: `python -m jarvis --setup` |
 | The first "what is this?" takes long | The vision model loads on first use, about 12 s. After that about 1 s |
 | Google sign-in failed | Settings, Other keys, and try again as often as you like. It says what went wrong |
 | The voice is slow or sounds simple | Plug in the charger; install `requirements-gpu.txt`; close programs that use the graphics card |
-| The screen is blank | `cd ui; npm install; npm run build` |
+| The screen is blank | Quit JARVIS, delete the folder `ui\dist` and double-click `start_jarvis.bat` |
 | The kill switch key is taken | Change `hotkeys.kill` in `data\config.json` |
 | Drive C is filling up | JARVIS keeps its models under `data\`. Set `OLLAMA_MODELS` to a folder on another drive. Windows' page file grows when memory is short and shrinks after a restart |
 

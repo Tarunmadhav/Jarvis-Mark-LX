@@ -42,7 +42,7 @@ voices (Kokoro). They are original characters in a similar style, not the actors
 FreeLLMAPI (MIT) is optional: JARVIS can talk to it, but none of it is included here.
 
 Python: httpx (BSD), aiohttp (Apache-2.0), psutil (BSD), pywin32 (PSF), keyring (MIT), NumPy, SciPy and SymPy (BSD),
-Pillow (HPND), OpenCV (Apache-2.0), PyAutoGUI (BSD), uiautomation (Apache-2.0), Send2Trash (BSD), pycaw and comtypes (MIT),
+Pillow (HPND), OpenCV (Apache-2.0), PyAutoGUI (BSD), Playwright (Apache-2.0; it drives the Chrome or Edge you already have), uiautomation (Apache-2.0), Send2Trash (BSD), pycaw and comtypes (MIT),
 nvidia-ml-py (BSD), ddgs (MIT), pypdf (BSD), sqlite-vec (MIT/Apache-2.0), tzdata (Apache-2.0), sentence-transformers (Apache-2.0),
 PyTorch (BSD), CTranslate2 (MIT), ONNX Runtime (MIT), sounddevice (MIT), google-auth-oauthlib (Apache-2.0), PyWinRT (MIT),
 Wasmtime (Apache-2.0), pytest (MIT). For the optional voices: Transformers and Accelerate (Apache-2.0), bitsandbytes (MIT).

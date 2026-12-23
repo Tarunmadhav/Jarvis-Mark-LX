@@ -4,6 +4,7 @@ import time
 
 from .plain import explain, plain
 from .agents.automation import AutomationAgent
+from .agents.browser import BrowserAgent
 from .agents.camera import CameraAgent
 from .agents.google import GoogleAgent
 from .agents.home import HomeAgent
@@ -42,6 +43,7 @@ class App:
         self.automation = AutomationAgent(bus)
         GoogleAgent(bus)
         MediaAgent(bus)
+        self.browser = BrowserAgent(bus, self.llm)
         self.camera = CameraAgent(bus, self.llm)
         self.lab = LabAgent(bus, self.llm)
         self.home = HomeAgent(bus)
@@ -83,6 +85,7 @@ class App:
         self.camera.off()
         self.lab.close()
         await self.bus.stop()
+        await self.browser.close()
         await self.llm.close()
         self.db.close()
 

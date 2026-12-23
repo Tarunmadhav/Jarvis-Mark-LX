@@ -15,7 +15,7 @@ from .config import DATA, ROOT, redact
 APPROVE = {"confirm", "yes", "yeah", "yep", "yes please", "please do", "sure", "approve", "approved", "yes confirm", "confirm it",
            "confirmed", "yes do it", "do it", "go ahead", "yes go ahead", "yeah go ahead", "sure go ahead", "ok go ahead", "okay go ahead",
            "go for it", "yes go for it", "yeah go for it", "yeah do it", "yes yes", "yeah sure", "yes sure", "yup", "of course", "that is fine",
-           "thats fine", "okay", "ok", "affirmative"}
+           "thats fine", "okay", "ok", "affirmative", "permission granted"}
 DENY = {"no", "nope", "deny", "denied", "cancel", "stop", "abort", "no cancel", "do not", "dont", "no thanks", "no thank you",
         "never mind", "nevermind", "leave it", "dont do it", "do not do it", "no dont", "no do not", "not now", "no leave it", "no way"}
 
@@ -84,7 +84,69 @@ def carries_data_out(spec, args: dict, ctx) -> bool:
     return url not in known and url not in ctx.user_text.lower() and not re.fullmatch(r"[\w-]{1,24}\.(?:com|org|net|in|co\.uk|io)", url)
 
 
+# "You have my permission": only ever looked for in what the person says or types, never in a page, mail or file.
+_P = r"(?:permi\w*ion\w*|approval|authori[sz]ation)"
+_ALL = r"(?:(?:my|full|the|all|every|complete|total|a|permanent|standing) )*"
+GIVES = re.compile(rf"""(?<!\bdo\ )(?<!\bdid\ )(?<!\bif\ )(?<!\bwhen\ )(?<!\buntil\ )(?<!\bonce\ )(?<!\bwhether\ )(?<!\bthink\ )(?<!\bsay\ )(?:
+    \b(?:you|u)(?:\ (?:always|now|already))*(?:['’]?ve|\ have|\ got|\ have\ got|['’]ve\ (?:always\ )?got)(?:\ (?:always|now|already))*\ {_ALL.replace(" ", chr(92) + " ")}{_P}
+    |\b(?:you|u)(?:['’]re|\ are|\ r)(?:\ (?:always|now|fully))*\ (?:allowed|permitted|authori[sz]ed)\b
+    |\bi\ (?:always\ )?(?:give|grant)\ (?:you|u)\ {_ALL.replace(" ", chr(92) + " ")}{_P}|\b{_P}\ granted\b|\bwith\ my\ {_P}
+    |\bwithout\ asking(?:\ me|\ for|\ my|\ any|\ first|\ again|\ {_P})*
+    |\b(?:no\ need\ to|don['’]?t|do\ not|never)\ ask(?:\ me)?(?=\ (?:again|first|for|any)|\W*$)(?:\ for|\ my|\ any|\ first|\ again|\ {_P})*)""", re.I | re.X)
+# "Don't delete anything without asking me" is the opposite, and "but not the photos" is more than code can judge: then it asks as usual.
+_LIMITS = re.compile(r"\b(?:but|except|unless|only)\b|\b(?:don['’]?t|do not|never|not|no|nothing|won['’]?t|can['’]?t|shouldn['’]?t)\b[^.!?]*\bwithout asking", re.I)
+_LASTING = re.compile(r"\balways\b|\bfrom now on\b|\bpermanent|\bforever\b|\bevery time\b|\bask(?: me)? again\b|\bnever ask\b", re.I)
+_FILL = set("yes yeah yep ok okay sure go ahead do it that this them all of the rest for to and so just please now then with one jarvis friday sir proceed carry on "
+            "continue because since always from forever permanently every time".split())
+_ANYTHING = re.compile(r"(?:(?:anything|everything|whatever|what)(?: (?:you|i|we|want|need|like|ask|say|on|my|pc|computer|system|is|needed|necessary))*)?"
+                       r"(?: ?(?:next|a|an|one|two|three|four|five|six|eight|ten|twelve|half|\d+|hours?|minutes?|today|tonight|day))*")
+_NUMBER = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "eight": 8, "ten": 10, "twelve": 12}
+LONGEST = 12  # hours of doing everything without asking
+
+
+def permission(text: str) -> tuple[str, float]:
+    """What the person gives permission for: "" nothing, "task" what else they say here, "this" what is going on, "all" everything for some hours, "always" one kind of thing."""
+    if not GIVES.search(text) or _LIMITS.search(text):
+        return "", 0
+    left = " ".join(w for w in re.sub(r"[^\w ]", " ", GIVES.sub(" ", text.lower())).split() if w not in _FILL)
+    lasting = bool(_LASTING.search(text))
+    if not left:
+        return "this", 0
+    if _ANYTHING.fullmatch(left):
+        m = re.search(r"(\w+) (hour|minute)", left)
+        n = (_NUMBER.get(m[1]) or float(m[1]) if m[1].isdigit() or m[1] in _NUMBER else 1) if m else LONGEST if lasting or "today" in left or "day" in left else 1
+        return "all", min(LONGEST, n / 60 if m and m[2] == "minute" else n)
+    return ("always" if lasting else "task"), 0
+
+
+def without_permission(text: str) -> str:
+    """The request itself: "you have my permission to clear the temp files" is "clear the temp files"."""
+    return re.sub(r"^(?:to|and|so)\s+|[\s,;]*(?:\b(?:and|because|since|as|so))?[\s,;.!]*$", "", GIVES.sub(" ", text).strip(" ,;.!"), flags=re.I).strip()
+
+
+# Once something from outside has been read, a permission covers only what the person's own words name: the page may have put the rest into the model's head.
+NAMES = {name: re.compile(rf"\b(?:{words})\b", re.I) for name, words in {
+    "mail_send": r"e-?mail\w*|mail|send|reply|write to|tell", "file_delete": r"delete|remove|erase|clean\w*|clear|bin|get rid|free up", "file_create": r"write|save|create|make|note\w*|file|update|report",
+    "file_move": r"move|rename|sort|organi[sz]e|tidy|put", "file_organize": r"sort|organi[sz]e|tidy|clean\w*", "file_open": r"open|run|start|launch", "fix_run": r"fix|repair|clean\w*|clear|temp\w*",
+    "app_manage": r"(?:un)?install\w*|update\w*|upgrade|remove|get rid", "dev_setup": r"set ?up|environment|project|install", "process_kill": r"kill|end|stop|close|force", "service_control": r"service|restart",
+    "power_shutdown": r"shut ?down|restart|reboot|turn off|power off", "radio_set": r"wi-?fi|bluetooth", "registry_write": r"registry|setting\w*|tweak", "home_control": r"lights?|lamps?|fans?|heat\w*|plugs?|home|scene|room",
+    "wintask_create": r"schedul\w*|task|every (?:day|week|morning)", "wintask_delete": r"schedul\w*|task", "routine_delete": r"routine|reminder", "memory_forget": r"forget|memor\w+",
+    "google_connect": r"google|gmail|calendar|drive|mail", "powershell_run": r"run|command|powershell|script|fix|repair|set ?up|configure|setting\w*|change|turn|install|update|tweak",
+    "ui_click": r"click|press|send|post|submit|buy|order|delete|fill|book", "input_hotkey": r"press|key\w*|shortcut|close", "input_type": r"type|write|fill|run|enter",
+    "web_task": r"complete|finish|do|course|fill|book|buy|order|apply|website|site|online|sign up|shop"}.items()}
+
+# What a permission doesn't cover, because it can't be put right afterwards or gives someone else a way in.
+NEVER = {"permission_give", "remote_pair", "face_enroll"}
+_STILL = re.compile(r"system or JARVIS folder|passwords or keys|installed program|network path")
+_SHELLS = {"powershell_run", "input_type", "wintask_create"}
+_GRAVE = re.compile(r"\b(?:remove-\w+|ri|rm|rmdir|rd|del|erase|clear-(?:content|recyclebin|disk|item)|format-volume|format(?:\.com)?\s+[a-z]:|diskpart|initialize-disk|bcdedit|"
+                    r"vssadmin|wbadmin|cipher|takeown|icacls|set-(?:executionpolicy|mppreference|acl)|add-mppreference|disable-\w+|uninstall-\w+|net1?\s+(?:user|localgroup)|"
+                    r"new-localuser|add-localgroupmember|invoke-expression|iex|downloadstring|invoke-webrequest|iwr|invoke-restmethod|irm|curl|wget|start-bitstransfer|\w+\.webclient|\w+\.tcpclient|reg(?:\.exe)?\s+delete)(?!\w)|\s-e(?:nc?|ncodedcommand)?\s|::delete\(", re.I)
+
+
 def plain_answer(text: str) -> str:
+    if permission(text)[0] == "this":
+        return "permission granted"
     words = " ".join(re.sub(r"[^a-z ]", " ", text.lower().replace("'", "")).split())
     return re.sub(r"^(?:jarvis|friday) | (?:sir|jarvis|friday|please)$", "", words)
 
@@ -104,6 +166,10 @@ def question(spec, args: dict) -> str:
     if re.match(r"[a-z]:[\\/]|~", value, re.I):  # nobody wants a whole path read out
         where = value.replace("/", "\\").rstrip("\\").split("\\")
         value = f"{where[-1]} in {where[-2]}" if len(where) > 2 else where[-1].replace(":", " drive")
+    if spec.name == "permission_give":
+        hours = args.get("hours") or 0
+        what = "doing anything" if "everything" in args["actions"] else ", ".join(a.replace("_", " ") for a in args["actions"])
+        return f"Stop asking you before {what}, " + (f"for the next {hours:g} hour{'s' * (hours != 1)}" if hours else "from now on")
     joint = " to " if spec.name == "mail_send" else ": "
     return f"{what}{joint + value[:70] if value else ''}{more}"
 
@@ -120,6 +186,7 @@ class Guard(Agent):
         self.pending: dict[str, tuple[asyncio.Future, Context | None]] = {}
         self.asking: dict | None = None  # the question on screen, for a HUD that opens in the middle of it
         self.procs: set[subprocess.Popen] = set()
+        self.free_until = 0.0  # "you have full permission": nothing asks until then, except what NEVER, _STILL and _GRAVE say
         self.on_halt: list = []  # thread-safe callbacks: stop speech, release keys
 
     async def check(self, agent: str, spec, args: dict, ctx) -> Tier:
@@ -150,6 +217,8 @@ class Guard(Agent):
             action="str:action name", args="str:arguments")
     async def authorize(self, action, args, ctx=None):
         spec = self.bus.spec(action)
+        if action == "permission_give" and not (ctx and ctx.source in ("voice", "text") and permission(ctx.user_text)[0]):
+            raise Denied("only the user can give permission, in their own words")
         requester = self.bus.providers[action][0].name
         if self.halted:
             self.audit(requester, action, args, spec.tier, "denied", "kill switch engaged")
@@ -159,10 +228,13 @@ class Guard(Agent):
         if leak:
             reason = "it was asked for after reading outside content, and this address could carry your data out"
         around = bool(ctx and ctx.refused and spec.tier != Tier.READ)  # a model may look for another way round a "no"
-        if tier == Tier.DESTRUCTIVE or spec.ask or leak or around or action in self.cfg["permissions"]["ask_first"]:
+        optional = not (tier == Tier.DESTRUCTIVE or spec.ask or leak or around)  # asked only because the user ticked it
+        if not optional or action in self.cfg["permissions"]["ask_first"]:
+            if not leak and self.permitted(spec, args, reason, ctx, optional):
+                self.audit(requester, action, args, tier, "allowed", "you had given permission, so I didn't ask")
+                return int(tier)
             if ctx and ctx.tainted and not reason:
                 reason = "asked for after reading outside content (web, file, mail, camera or screen)"
-            optional = not (tier == Tier.DESTRUCTIVE or spec.ask or leak or around)  # asked only because the user ticked it
             if not await self.confirm(spec, args, tier, reason, ctx, optional):
                 if ctx:
                     ctx.refused = True
@@ -171,6 +243,25 @@ class Guard(Agent):
         if self.halted:
             raise Denied("kill switch is engaged")
         return int(tier)
+
+    def permitted(self, spec, args, reason, ctx, optional) -> bool:
+        """Has the person said, in their own words, that this needs no question?"""
+        if not ctx or ctx.source not in ("voice", "text") or ctx.refused or spec.name in NEVER:
+            return False
+        if not (ctx.granted or time.time() < self.free_until or spec.name in self.cfg["permissions"]["granted"]):
+            return False
+        if optional:
+            return True
+        if ctx.tainted:
+            if spec.name not in ctx.named and not (spec.name in NAMES and NAMES[spec.name].search(ctx.user_text)):
+                return False
+            if spec.name == "mail_send" and str(args.get("to", "")).lower() not in ctx.user_text.lower():
+                return False  # "my sister" was looked up, and a mail can't be called back
+        return not (_STILL.search(reason) or spec.name in _SHELLS and _GRAVE.search(json.dumps(args, default=str)))
+
+    def set_free(self, until: float):
+        self.free_until = until
+        self.bus.publish("permission", {"until": until}, self.name)
 
     async def confirm(self, spec, args, tier, reason, ctx=None, optional=False) -> bool:
         async with self.confirm_lock, self.hands_lock:
@@ -212,6 +303,8 @@ class Guard(Agent):
         words = plain_answer(text)
         for cid in [cid] if cid else list(self.pending):
             if words in APPROVE:
+                if words == "permission granted" and (owner := self.pending.get(cid, (None, None))[1]):
+                    owner.granted = True  # not just this step: the rest of that task too
                 self.answer(cid, True)
                 return True
             if words in DENY:
@@ -242,6 +335,7 @@ class Guard(Agent):
             if not future.done():
                 future.set_result(False)
         self.bus.cancel_running()
+        self.set_free(0)
         self.audit("guard", "kill_switch", {"source": source}, Tier.DESTRUCTIVE, "engaged", "all agents halted")
         self.bus.publish("halted", {"halted": True}, self.name)
         self.bus.publish("alert", {"level": "critical", "title": "Kill switch engaged",

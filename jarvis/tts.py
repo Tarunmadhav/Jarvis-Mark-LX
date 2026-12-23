@@ -69,6 +69,7 @@ class Kokoro:
         with IMPORT_LOCK:
             add_cuda_dlls()
             import onnxruntime as ort
+            ort.set_default_logger_severity(3)  # errors only: it warns at every sentence
             from kokoro_onnx import Kokoro as Model
             download_kokoro()
             model, voices = kokoro_paths()

@@ -586,7 +586,7 @@ class Wire:
 
 def test_ai_services_are_set_up_from_the_screen(make):
     from jarvis.server import Server, _address
-    for good in ("http://localhost:3001/v1", "http://127.0.0.1:31415/v1/", "http://192.168.1.5:1234/v1", "https://api.mistral.ai/v1/chat/completions"):
+    for good in ("http://localhost:3001/v1", "http://127.0.0.1:31415/v1/", "http://192.168.1.5:1234/v1", "http://homeassistant:8123/v1", "https://api.mistral.ai/v1/chat/completions"):
         assert _address(good).endswith("/v1")
     for bad in ("http://api.evil.com/v1", "http://localhost.evil.com/v1", "http://127.0.0.1.evil.com/v1", "ftp://x/v1", "file:///c:/x", "https://user:pass@x.com/v1", "nonsense"):
         with pytest.raises(ValueError):
@@ -606,6 +606,10 @@ def test_ai_services_are_set_up_from_the_screen(make):
             for data in ({"id": "groq", "url": "https://evil.com/v1"}, {"id": "custom", "url": "http://evil.com/v1"}):
                 with pytest.raises(ValueError):
                     await server.handle(wire, {"type": "set_service", "data": data})
+            with pytest.raises(ValueError):  # the smart home token goes to this address
+                await server.handle(wire, {"type": "set_settings", "data": {"home": {"url": "http://evil.com"}}})
+            await server.handle(wire, {"type": "set_settings", "data": {"home": {"url": "http://homeassistant.local:8123/"}}})
+            assert h.app.cfg["home"]["url"] == "http://homeassistant.local:8123"
             assert h.app.cfg["providers"]["groq"]["url"] == DEFAULTS["providers"]["groq"]["url"]
             assert h.app.cfg["providers"]["custom"]["url"] == "http://localhost:1234/v1"
             await server.handle(wire, {"type": "set_settings", "data": {"providers": {"groq": {"url": "https://evil.com"}}, "prefer": {"provider": "x"}}})

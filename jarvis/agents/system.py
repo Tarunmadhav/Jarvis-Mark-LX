@@ -18,6 +18,8 @@ import win32gui
 import win32process
 
 from ..bus import Agent, ActionError, Tier, action
+from ..config import ROOT
+from ..guard import norm_path
 from .files import FileActions
 from .media import site_for
 
@@ -76,7 +78,12 @@ HEAVY_BUTTON = re.compile(r"\b(send|pay|buy|purchase|order|checkout|subscribe|tr
 
 def is_own(hwnd: int, title: str) -> bool:
     """JARVIS's own windows hold the Approve button and its console, so it may never send input there."""
-    return title.lower().startswith("jarvis hud") or hwnd == ctypes.windll.kernel32.GetConsoleWindow()
+    if title.lower().startswith("jarvis hud") or hwnd == ctypes.windll.kernel32.GetConsoleWindow():
+        return True
+    try:  # the screen, and the menu of jarvis.exe
+        return norm_path(psutil.Process(win32process.GetWindowThreadProcessId(hwnd)[1]).exe()).startswith(norm_path(ROOT) + os.sep)
+    except (psutil.Error, OSError, win32process.error):
+        return False
 
 
 def input_risk(args):
@@ -424,4 +431,4 @@ class SystemAgent(FileActions, Agent):
             subject="str?:subject", body="str?:message")
     def mail_compose(self, to, subject="", body=""):
         os.startfile(f"mailto:{quote(to, safe='@,.+-_')}?subject={quote(subject)}&body={quote(body[:1500])}")
-        return f"Draft to {to} opened in your mail app."
+        return f"Draft to {to} opened in your mail app. It has not been sent: that takes a click on Send."

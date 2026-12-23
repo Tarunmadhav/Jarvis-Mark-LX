@@ -111,6 +111,7 @@ export default function App() {
   const [toasts, setToasts] = useState([])
   const [flash, setFlash] = useState(0)
   const [halted, setHalted] = useState(false)
+  const [free, setFree] = useState(0)  // until when it may act without asking
   const [graph, setGraph] = useState({ nodes: [], edges: [] })
   const [node, setNode] = useState(null)
   const [wide, setWide] = useState(false)
@@ -188,6 +189,7 @@ export default function App() {
       hello: (d) => {
         setAgents(d.agents)
         setHalted(d.halted)
+        setFree(d.free_until)
         setTasks(d.tasks ?? [])
         setConfirm(d.confirm ?? null)
         setVoice(d.voice_state)
@@ -263,6 +265,7 @@ export default function App() {
         setHalted(d.halted)
         if (!d.halted) setToasts((list) => list.filter((t) => t.title !== 'Kill switch engaged'))
       },
+      permission: (d) => setFree(d.until),
       graph: (d) => { setGraph(d); setNode(null) },
       memory_changed: () => {
         clearTimeout(graphTimer)
@@ -310,6 +313,7 @@ export default function App() {
   const hour = new Date().getHours()
   const you = settings?.config.persona.address
   const command = (text) => () => send('command', { text })
+  const acting = free * 1000 > Date.now()  // the readings redraw this every two seconds
   const act = (name, args = {}) => () => send('action', { name, args })
 
   return (
@@ -325,8 +329,10 @@ export default function App() {
           {mic && <span className="lamp"><i />Microphone on</span>}
           {camera.on && <span className="lamp camera"><i />Camera on{camera.why.length > 0 && `: ${camera.why.join(', ')}`}</span>}
           {phone && <span className="lamp"><i />Phone link open</span>}
+          {acting && <span className="lamp camera"><i />Acts without asking until {new Date(free * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>}
         </div>
         <div className="grow" />
+        {acting && <button onClick={act('permission_take')}>Ask me again</button>}
         {moved && <button onClick={resetLayout}>Tidy panels</button>}
         <button onClick={act('gestures', { on: !gestures })} aria-pressed={gestures}>{gestures ? 'Stop gestures' : 'Gestures'}</button>
         <button onClick={() => setShowSettings('Character')} disabled={!settings}>Settings</button>

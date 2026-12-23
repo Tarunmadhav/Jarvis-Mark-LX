@@ -102,6 +102,7 @@ DEFAULTS = {
     "permissions": {
         # Everyday changes run without asking. Name one here to be asked first. DESTRUCTIVE always asks.
         "ask_first": [],
+        "granted": [],  # "you always have permission to ...": these don't ask any more, although they are heavy
         "confirm_timeout": 45,
     },
     "monitor": {
@@ -116,6 +117,7 @@ DEFAULTS = {
     "sentinel": {"enabled": True, "interval": 5},
     "brief": {"feeds": ["https://feeds.bbci.co.uk/news/world/rss.xml"], "daily_at": ""},
     "home": {"url": ""},
+    "web": {"sites": []},  # where JARVIS may do jobs by itself; each was approved once
     "remote": {"enabled": False, "chat_id": 0},
     "scenes": {"good evening": {"lights": "on", "music": "", "focus": False, "open": []}},
     "ui": {"port": 8765, "performance_mode": False, "sounds": True, "launch": True},

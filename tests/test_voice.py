@@ -406,3 +406,60 @@ def test_words_are_written_down_during_the_pause_but_it_waits_for_a_real_one(mak
             hear(0, 1)
             assert done[1] == "remind me to"
     run(go())
+
+
+def test_a_lost_microphone_is_looked_for_until_it_is_back(make, monkeypatch):
+    from jarvis.agents import voice as module
+    monkeypatch.setattr(module, "SILENT", 0.05)
+
+    async def go():
+        async with make() as h:
+            voice, tries = ready(h), []
+
+            class Stream:
+                stop = close = lambda self: None
+
+            def look():
+                tries.append(1)
+                voice._close_mic()
+                if len(tries) < 3:
+                    raise OSError("no device")
+                voice.stream = Stream()
+            voice.stream, voice._open_sound = Stream(), look
+            threading.Thread(target=voice._listen_loop, daemon=True).start()
+            await until(lambda: len(tries) >= 3 and voice.stream and not voice._lost)
+            assert len([e for e in h.seen("error") if "keep looking" in e["message"]]) == 1  # said once, not every time
+            h.app.guard.trip("test")
+            await asyncio.sleep(0.3)
+            before = len(tries)
+            await asyncio.sleep(0.6)
+            assert len(tries) == before and voice.stream is None  # the kill switch keeps it closed
+    run(go())
+
+
+def test_a_film_in_the_room_does_not_get_answers(make):
+    """It talked back at a film for minutes: each answer gave the film something to talk over."""
+    film = "I've given over twenty years of law service to this job. If you think you can walk in here, Bennett, and take it all away from me, then you have no idea who you are dealing with."
+    order = "open the big report on my desktop and tell me what it says about the sales in the north and the south for each month of the last year please"
+
+    async def go():
+        async with make() as h:
+            voice, judged = ready(h, film, film, "Jarvis, " + film, order), []
+            voice.on_command = lambda text, source: asyncio.sleep(0, h.events.append(("command", text)))
+            voice.judge = lambda text: asyncio.sleep(0, judged.append(text) or True)
+            voice.say("A long explanation.")
+            await until(lambda: voice.speaker.buffered() > 0.9)
+            feed(voice, *[QUIET] * 6, *[LOUD] * 6, *[QUIET] * 16)
+            assert voice.state == "speaking" and not voice.speaker.held  # it carries on with what it was saying
+            voice.speaker.clear()
+            await until(lambda: voice.state == "idle")
+            voice.follow_until = time.monotonic() + 5  # also right after a question of its own
+            feed(voice, *[QUIET] * 6, *[LOUD] * 6, *[QUIET] * 16)
+            await until(lambda: len(h.seen("overheard")) == 2)
+            assert not judged and not h.seen("command") and "Was that for me?" not in voice.mouth.said
+            for n in (1, 2):  # with the name, or when it starts like a request, length doesn't matter
+                voice.follow_until = time.monotonic() + 5
+                feed(voice, *[QUIET] * 6, *[LOUD] * 6, *[QUIET] * 16)
+                await until(lambda: len(h.seen("command")) == n)
+                voice._set("idle")
+    run(go())

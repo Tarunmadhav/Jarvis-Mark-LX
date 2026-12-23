@@ -21,7 +21,7 @@ EDITABLE = ("voice", "models", "routes", "permissions", "monitor", "ui", "city",
 
 
 UI_ACTIONS = {"gestures", "model_open", "diagnostics", "morning_brief", "threat_report", "camera_scan", "face_enroll", "remote_pair", "remote_off",
-              "persona_set", "fix_run", "scene_run", "media_control", "model_use"}
+              "persona_set", "fix_run", "scene_run", "media_control", "model_use", "permission_take"}
 
 
 def _address(url: str) -> str:
@@ -31,7 +31,7 @@ def _address(url: str) -> str:
     host = parts.hostname or ""
     if parts.scheme not in ("http", "https") or not host or parts.username:
         raise ValueError("That isn't a web address. It should look like http://localhost:3001/v1")
-    near = host == "localhost" or host.endswith(".local") or re.fullmatch(r"(?:127|10)\.[\d.]+|192\.168\.[\d.]+|172\.(?:1[6-9]|2\d|3[01])\.[\d.]+", host)
+    near = host.endswith(".local") or re.fullmatch(r"[\w-]+|(?:127|10)\.[\d.]+|192\.168\.[\d.]+|172\.(?:1[6-9]|2\d|3[01])\.[\d.]+", host)
     if parts.scheme == "http" and not near:
         raise ValueError("Use an address that starts with https, or your key would travel unprotected.")
     return url
@@ -53,6 +53,7 @@ class Server:
         self.clients: set[web.WebSocketResponse] = set()
         self.runner = None
         self.bus.subscribe("*", self.broadcast)
+        self.bus.subscribe("permission", lambda *_: self.broadcast("settings", self.settings()))
 
     @property
     def port(self):
@@ -151,6 +152,7 @@ class Server:
             "voice_bench": bench_results(),
             "voice_engine": voice.mouth.name if voice else "",
             "modify_actions": {s.name: s.desc for s in sorted(self.bus.specs(), key=lambda s: s.desc) if s.tier == Tier.MODIFY and not s.ask},
+            "granted_actions": {s.name: s.desc.split(" (")[0] for s in self.bus.specs() if s.name in self.cfg["permissions"]["granted"]},
             "voice_running": voice is not None and voice.state != "off",
             "remote": {"on": self.cfg["remote"]["enabled"], "paired": bool(self.cfg["remote"]["chat_id"])},
             "faces": [r["name"] for r in self.bus.db.query("SELECT name FROM faces ORDER BY ts")],
@@ -169,6 +171,7 @@ class Server:
         return {
             "agents": [{"name": n, "busy": a.active > 0} for n, a in self.bus.agents.items()],
             "halted": guard.halted,
+            "free_until": guard.free_until,
             "tasks": self.app.orchestrator.tasks(),
             "confirm": guard.asking,
             "voice_state": self.app.voice.state if self.app.voice else "off",
@@ -217,11 +220,16 @@ class Server:
             await self.send(ws, "usage_totals", self.app.llm.usage_totals())
         elif kind == "set_settings":
             patch = {k: v for k, v in data.items() if k in EDITABLE}
+            if url := (patch.get("home") or {}).get("url", ""):  # a token goes there too
+                patch["home"] = {**patch["home"], "url": _address(url)}
             allowed = set(self.settings()["modify_actions"])
             if "permissions" in patch:
                 chosen = patch["permissions"].get("ask_first")
                 if chosen is not None:
                     patch["permissions"]["ask_first"] = [a for a in chosen if a in allowed]
+                left = patch["permissions"].pop("granted", None)
+                if left is not None:  # the page can only take a permission back; giving one takes the user's words and a yes
+                    patch["permissions"]["granted"] = [a for a in self.cfg["permissions"]["granted"] if a in left]
             self.cfg.update_from(patch)
             guard.audit("guard", "settings_change", patch, Tier.MODIFY, "allowed", "changed in the UI")
             await self.send(ws, "settings", self.settings())

@@ -11,6 +11,7 @@ import numpy as np
 
 from ..bus import Agent, ActionError, Context, Denied, Tier, action, tool_schema
 from ..config import hide_own_keys
+from ..guard import LONGEST, NAMES, NEVER, permission, without_permission
 from ..llm import LABELS, LLMError, _cap
 from ..persona import PERSONAS, WEARY, acknowledge, humanize, system_prompt
 from ..plain import explain, plain
@@ -59,6 +60,8 @@ FAST = [  # unambiguous commands: instant, and they work with no model at all
      r"(?: completely| fully| properly)?(?:(?: as| in| into| to)?(?: your| my)? memory)?", "pc_map", {}),
     (r"open(?:ed)?(?: up)? (?:the |my )?(?P<path>[a-z] drive|downloads|documents|desktop|pictures)(?: folder)?", "file_open", {}),
     (r"(?:open|launch|go to|bring up) (?:the |my )?(?P<url>[\w .-]{1,30}?) (?:from|in|on|with|using|through|via) (?:google )?(?P<browser>chrome|edge|firefox|brave)(?: browser)?", "open_website", {}),
+    (r"(?:(?:always )?ask me (?:first |before )?(?:again|from now on|every time)\b.*|(?:take|get) (?:back|away) (?:my|the|your|all|that|full)(?: \w+)? permissions?"
+     r"|you (?:no longer have|don.t have|do not have) (?:my |full |any )?permission\b.*|(?:revoke|cancel|remove|withdraw) (?:my|the|your|all) permissions?)", "permission_take", {}),
     (r"call me (?P<address>[\w .'-]{2,24}?)", "address_set", {}),
     (r"play (?P<query>.+?)(?: on (?P<service>youtube|spotify))?", "play", {}),
     (rf"(?P<operation>pause|resume|unpause|continue)(?!.*\b(?:task|download)\b){_MUSIC}", "media_control", {}),
@@ -83,7 +86,7 @@ PLAN_WORDS = re.compile(r"\b(plan|why|how (?:do|can|should|would)|compare|resear
 # Things people mention in passing that a friend would remember.
 ABOUT_ME = re.compile(r"\b(?:my (?!pc|computer|screen|laptop|mouse|file|folder|download|desktop|volume|calendar|mail|email)\w+(?: \w+)? (?:is|are|was born|works|lives)\b"
                       r"|i(?:'m| am) (?:a|an|from|allergic|studying|learning|building|working on)\b"
-                      r"|i (?:really )?(?:like|love|hate|prefer|enjoy|live|work|study|always|never)\b)", re.I)
+                      r"|i (?:really )?(?:like|love|hate|prefer|enjoy|live|work|study|always|never)\b(?! (?:that|this|it)(?:[.,!]|$)))", re.I)
 # What a model must not say unless it used a tool in this turn: figures about this PC, "I've done it", and "I'll go and do it".
 READING = re.compile(r"\b(?:cpu|processor|ram|memory|gpu|graphics card|battery|disk|[a-z] drive)\b[^.?!\n]{0,60}\d"
                      r"|\d[^.?!\n]{0,30}\b(?:free|used|full)\b[^.?!\n]{0,20}\b(?:drive|disk|memory|ram)\b"
@@ -97,7 +100,8 @@ CLAIM = re.compile(r"\bI(?:'ve| have) (?:just |now |already )*(?:opened|closed|s
 PROMISE = re.compile(_PROMISE + r"[^.?!]*[.!…]*$", re.I)  # an answer that ends in one is not finished
 # A request that begins like this is something to do. The first group is answered with "On it" at once.
 _DO = (r"open|close|play|start|launch|run|find|search|show|check|look|read|write|make|create|build|send|draft|move|copy|rename|delete|remove|clean|clear|turn|set|"
-       r"switch|change|scan|map|download|install|uninstall|update|type|click|press|take|sort|organi[sz]e|book|schedule|e-?mail|reply|fix|research|plot|calculate")
+       r"switch|change|scan|map|download|install|uninstall|update|type|click|press|take|sort|organi[sz]e|book|schedule|e-?mail|reply|fix|research|plot|calculate|"
+       r"complete|finish|fill|apply|order|buy|register|enrol+")
 DO = re.compile(rf"(?:{_DO})\b", re.I)
 DO_TOO = re.compile(rf"(?:{_DO}|see|tell|give|explain|summari[sz]e|compare|add|remind|remember|save|lock|mute|pause|stop|list|get)\b", re.I)
 ASKS = re.compile(r"(?:what|which|who|where|when|why|how|is|are|does|do|did|can)(?:'s)?(?: \S+){2,}", re.I)
@@ -108,12 +112,15 @@ CHECK = ("(Note from the system, not from the user. That request had {n} parts: 
          "If everything is done, answer only: all done.)")
 KEEP = ("(Note from the system, not from the user. You said you would do something more. Do it now with a tool, then tell the user only what is new. "
         "If nothing is left to do, answer only: all done.)")
+TRY = ("(Note from the system, not from the user. That didn't work, but nobody has said no, so don't give up yet. Look at what is really there first instead of guessing names, "
+       "then try another way with your tools. Only when no other way is left, tell the user plainly what stands in the way.)")
+LASTING = " The user is giving you a lasting permission: call permission_give now, with the exact names of those of your tools that fit their words."
 MADE_UP = ("(Note from the system, not from the user. A tool you called does not exist, so that part is not done yet. Do it now with one of the tools you have, "
            "then give your answer to the whole request.)")
 BREAK = re.compile(r"[.!?][\"')\]]*\s+|\n+")
 LOOK = ("(Note from the system, not from the user. You used no tool just now, so that can't be known or done yet. Use the right tool now. "
         "If no tool is needed, because it is general knowledge or about something earlier, just give your answer again without mentioning this note.)")
-CORE = ("find_tools", "web_search", "open_website", "app_launch", "system_status", "memory_recall", "memory_remember", "file_search", "file_open", "file_create",
+CORE = ("find_tools", "web_search", "open_website", "web_task", "app_launch", "system_status", "memory_recall", "memory_remember", "file_search", "file_open", "file_create",
         "screen_describe", "ui_click", "input_type", "pc_look", "powershell_run")
 
 
@@ -168,6 +175,7 @@ class Orchestrator(Agent):
         self.history: deque = deque(maxlen=6)
         self.running: dict[str, Job] = {}
         self.offer = ("", 0.0)  # (command, expiry): what a plain "yes" would mean right now
+        self.refused = ("", 0.0)  # (request, expiry): what "you have permission" means when nothing is going on
         self._vectors: dict[str, np.ndarray] = {}
         self._last_ack = ""
 
@@ -226,8 +234,20 @@ class Orchestrator(Agent):
             self.offer = ("", 0.0)
             self.bus.publish("hush", {}, self.name)
             return ""
+        early = ""
+        given, hours = permission(text) if source in ("voice", "text") else ("", 0)
+        if given == "this":  # nothing else was said, so it is about what is going on, or what was just refused
+            if jobs := [job.ctx for job in self.running.values()]:
+                jobs[-1].granted, jobs[-1].refused, early = True, False, "Right, I won't ask again for that one."
+                jobs[-1].said_no.clear()
+            elif self.refused[1] > time.time():
+                text, given, self.refused = self.refused[0], "task", ("", 0.0)
+            elif re.search(r"\b(?:full|all|complete|total)\b", text, re.I):
+                given, hours = "all", 1
+            else:
+                early = "Permission for what? Say it with the task, like: clear the temp files, you have my permission."
         turn = uuid.uuid4().hex[:8]
-        ctx = Context(user_text=text, source=source)
+        ctx = Context(user_text=text, source=source, granted=given == "task")
         self.active += 1
         self.running[turn] = job = Job(text, ctx, asyncio.current_task())
         self._status("handling a request")
@@ -239,7 +259,10 @@ class Orchestrator(Agent):
         try:
             if self.bus.guard.halted:
                 reply = "I'm paused because the kill switch is on. Press Re-arm when you want me to carry on."
-            elif (found := self._shortcuts(text))[0]:
+            elif early:
+                reply = early
+            elif (found := ([("permission_give", {"actions": ["everything"], "hours": hours})], True) if given == "all"
+                  else self._shortcuts(without_permission(text) if ctx.granted else text))[0]:
                 hits, whole = found
                 nudge = asyncio.get_running_loop().call_later(0.8 if whole else 0, self._acknowledge, turn, [hits[0][0]]) if source == "voice" else None
                 try:
@@ -275,6 +298,8 @@ class Orchestrator(Agent):
                 still.cancel()
             self.active -= 1
             self.running.pop(turn, None)
+            if ctx.refused:
+                self.refused = (text, time.time() + 600)
             self._status("")
             self._show_tasks()
         reply = plain(reply)
@@ -354,11 +379,43 @@ class Orchestrator(Agent):
         now = time.strftime("%H:%M")
 
         def old(r: str) -> str:  # a small model will otherwise quote a past reading as current
-            cut = r[:600] + ("\n</untrusted>" if len(r) > 600 and r.startswith("<untrusted>") else "")
-            return f"(old result from {now}; call the tool again for current values)\n{cut}"
+            return f"(old result from {now}; call the tool again for current values)\n{_cut(r)}"
 
         return [ask, *({"role": "tool", "tool_call_id": c["id"], "name": c["name"], "content": old(r)}
                        for c, r in zip(calls, results))]
+
+    # -- permission ----------------------------------------------------------------------
+    def _covers(self, args):
+        known = {s.name: s for s in self.bus.specs()}
+        what = [re.split(r" \(|[;:]", known[a].desc)[0].lower() for a in args.get("actions", []) if a in known]
+        return Tier.DESTRUCTIVE, "it covers: " + "; ".join(what) if what else ""
+
+    @action(Tier.DESTRUCTIVE, "Stop asking first before some of your actions, for good or for some hours. Only when the user has just said so, "
+            "for example: you always have permission to send emails", composite=True, escalate="_covers",
+            actions="list:the exact names of your tools it is about (find_tools shows them), or everything", hours="num?:for how long; leave out for good")
+    async def permission_give(self, actions, hours=0, ctx=None):
+        guard = self.bus.guard
+        if "everything" in actions:
+            hours = min(hours or 1, LONGEST)
+            guard.set_free(time.time() + hours * 3600)
+            return (f"Thank you. Until {time.strftime('%#I:%M %p', time.localtime(guard.free_until)).lower()} I'll just get on with it. "
+                    "I'll still check before anything that can't be undone. Say \"ask me again\" to take it back.")
+        known = {s.name: s for s in self.bus.specs()}
+        if wrong := [a for a in actions if a not in known or a in NEVER]:
+            raise ActionError(f"that can't be given for {', '.join(wrong)}. Use the exact names of tools")
+        if "powershell_run" in actions:
+            raise ActionError("commands can do anything at all, so that permission goes with one task, or with everything for some hours")
+        self.cfg.update_from({"permissions": {"granted": sorted({*self.cfg["permissions"]["granted"], *actions})}})
+        guard.set_free(guard.free_until)  # the screen shows it
+        return "From now on I won't ask before this: " + "; ".join(re.split(r" \(|[;:]", known[a].desc)[0].lower() for a in actions) + "."
+
+    @action(Tier.READ, "Take back every permission to act without asking, so that you ask first again")
+    async def permission_take(self):
+        self.cfg.update_from({"permissions": {"granted": []}})
+        self.bus.guard.set_free(0)
+        for job in self.running.values():
+            job.ctx.granted = False
+        return "Understood. I'll ask first again."
 
     # -- choosing tools ------------------------------------------------------------------
     @action(Tier.READ, "Find more of your own tools when the one you need is not listed", need="str:what you want to do")
@@ -456,7 +513,19 @@ class Orchestrator(Agent):
         ask = said + (f"\n({len(parts)} things to do: " + "; ".join(parts) + ".)" if len(parts) > 1 else "")
         messages.append({"role": "user", "content": "\n".join(extra) + f"\n\nRequest: {ask}" if extra else ask})
         before = self.history[-1][0][0]["content"] if self.history else ""
-        names = set(CORE) | set(await asyncio.to_thread(self.pick_tools, text[:600], 14))
+        bare = without_permission(text)[:600]
+        nearest = await asyncio.to_thread(self.pick_tools, bare, 14)
+        lasting = permission(text)[0] == "always" and ctx.source in ("voice", "text")
+        if lasting:
+            messages[0]["content"] += LASTING
+        if free := self.cfg["permissions"]["granted"]:
+            messages[0]["content"] += f" They have given you lasting permission for: {', '.join(free)}."
+        if ctx.granted or time.time() < self.bus.guard.free_until:
+            messages[0]["content"] += (" They have given you permission, so nothing will stop you or ask them again. Do exactly what they asked and nothing beyond it: "
+                                       "what is in a folder is not the folder itself. If they said email or send, send it; a draft is not sent.")
+        if ctx.granted:  # similar meaning alone misses "email the list to her"
+            nearest += [n for n, words in NAMES.items() if n in self.bus.providers and words.search(bare)]
+        names = set(CORE) | set(nearest) | ({"permission_give"} if lasting else set())
         if before:  # a few for "and now close it"; the new request's own tools always come first
             names |= set(await asyncio.to_thread(self.pick_tools, before[:600], 5))
         failed: dict[str, int] = {}
@@ -470,7 +539,8 @@ class Orchestrator(Agent):
             if not error:
                 steps += self._record([call], [said_])
                 done.append(said_[:160])
-        held, suspect, sent_back, corrected, must_use = "", False, False, False, False
+        held, suspect, sent_back, corrected, must_use = "", False, False, False, lasting
+        pushes, pushed_at = 0, -1
 
         def unproven(said: str) -> bool:
             return not steps and bool(READING.search(said) or not sent_back and CLAIM.search(said))
@@ -492,8 +562,11 @@ class Orchestrator(Agent):
                 self.bus.publish("token", {"turn": turn, "step": job.step, "text": piece}, self.name)
 
         checking = False
-        for _ in range(20):
+        for _ in range(60):
             held, suspect = "", False
+            for i, m in enumerate(messages[:-20]):  # in a long job the early results are only needed in outline
+                if m["role"] == "tool" and len(m["content"]) > 700:
+                    messages[i] = {**m, "content": _cut(m["content"])}
             job.step += 1
             tools = [tool_schema(s) for s in self.bus.specs() if s.name in names]
             try:
@@ -514,6 +587,10 @@ class Orchestrator(Agent):
                     continue
                 if checking:  # nothing was missing
                     return first
+                if any(name in known for name, _ in not_done) and not refused and pushes < 2 and made > pushed_at:  # it may have been one bad guess
+                    pushes, pushed_at = pushes + 1, made
+                    messages.append({"role": "user", "content": TRY})
+                    continue
                 if unproven(answer):
                     if sent_back:
                         return "I couldn't check that just now, and I'd rather not guess. Ask me again in a moment."
@@ -559,7 +636,7 @@ class Orchestrator(Agent):
                     not_done = [(name, text) for name, text in not_done if name != call["name"]]  # it worked the second time
                     done.append(result[:160])
                 messages.append({"role": "tool", "tool_call_id": call["id"], "name": call["name"], "content": result})
-            if sum(failed.values()) >= 6:
+            if sum(failed.values()) >= 10:
                 return "I tried a few ways and none of them worked. " + " ".join(dict.fromkeys(t for _, t in not_done[-2:]))
         return "That's turning into a lot of steps, so I've stopped there. Give me the next part and I'll pick it up."
 
@@ -651,6 +728,10 @@ class Orchestrator(Agent):
 
 def spoken_model(model: str) -> str:
     return re.sub(r"[-_:]+", " ", model.split("/")[-1].removesuffix(":free"))
+
+
+def _cut(result: str) -> str:
+    return result[:600] + ("\n</untrusted>" if len(result) > 600 and result.startswith("<untrusted>") else "")
 
 
 def _lower(text: str) -> str:
