@@ -1,5 +1,6 @@
 """Research agents: web search, page reading, weather."""
 import ipaddress
+import re
 import socket
 import threading
 import time
@@ -121,6 +122,17 @@ class ResearchAgent(Agent):
                     text = body.decode(r.encoding or "utf-8", errors="replace")
                     return (html_to_text(text) if "html" in kind else text)[:8000]
         raise ActionError("too many redirects")
+
+    @action(Tier.READ, "Convert money from one currency to another at today's rate", amount="num:how much", source="str:three-letter code, like USD", target="str:three-letter code, like INR")
+    def currency_convert(self, amount, source, target):
+        a, b = source.strip().upper(), target.strip().upper()
+        if not (re.fullmatch("[A-Z]{3}", a) and re.fullmatch("[A-Z]{3}", b)):
+            raise ValueError("use the three-letter codes, like USD and INR")
+        r = httpx.get("https://api.frankfurter.dev/v1/latest", params={"base": a, "symbols": b}, timeout=10, verify=trusted())
+        rate = r.json().get("rates", {}).get(b) if r.status_code == 200 else 1 if a == b else None
+        if not rate:
+            raise ActionError(f"I have no rate from {a} to {b}")
+        return f"{amount:,.2f} {a} is {amount * rate:,.2f} {b}, at the rate of {r.json().get('date', 'today')}."
 
     @action(Tier.READ, "Get the weather for a city or region: now, today and each day of the coming week", city="str?:its name; leave out for the user's own city",
             today_only="bool?:leave out the coming days")

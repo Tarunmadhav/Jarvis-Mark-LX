@@ -6,10 +6,10 @@ import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js'
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js'
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js'
 
-export const ACCENT = { jarvis: '#48dbff', friday: '#ffa04d' }
-const ALARM = new THREE.Color('#ff4747')
-const ARMOUR = new THREE.Color('#7a0a1b')
-const GOLD = new THREE.Color('#f2b544')
+export const ACCENT = { jarvis: '#48dbff', friday: '#be8cff' }
+const ALARM = new THREE.Color('#ffe04a')
+const colours = (accent, armour, edge, deep) => ({ accent: new THREE.Color(accent), armour: new THREE.Color(armour), edge: new THREE.Color(edge), deep: new THREE.Color(deep) })
+const LOOK = { jarvis: colours(ACCENT.jarvis, '#0f3f70', '#a9dcff', '#04070d'), friday: colours(ACCENT.friday, '#4a1f80', '#7ff0c4', '#0a0613') }
 
 const CORE_VERTEX = `
   uniform float uTime, uEnergy; varying vec3 vNormal, vView; varying float vWave;
@@ -74,8 +74,8 @@ export default function Scene({ live, performanceMode }) {
     renderer.setPixelRatio(performanceMode ? 1 : Math.min(window.devicePixelRatio, 1.5))
     host.appendChild(renderer.domElement)
     const scene = new THREE.Scene()
-    scene.background = new THREE.Color('#07050b')
-    scene.fog = new THREE.Fog('#07050b', 14, 42)
+    scene.background = LOOK.jarvis.deep.clone()
+    scene.fog = new THREE.Fog(LOOK.jarvis.deep.clone(), 14, 42)
     const camera = new THREE.PerspectiveCamera(50, 1, 0.1, 120)
 
     const accent = new THREE.Color(ACCENT.jarvis)
@@ -120,8 +120,8 @@ export default function Scene({ live, performanceMode }) {
     blade.closePath()
     const plate = new THREE.ExtrudeGeometry(blade, { depth: 0.16, bevelEnabled: false, curveSegments: 14 })
     const trim = new THREE.EdgesGeometry(plate, 30)
-    const steel = new THREE.MeshBasicMaterial({ color: ARMOUR.clone(), transparent: true, opacity: 0.88 })
-    const gold = new THREE.LineBasicMaterial({ color: GOLD.clone(), transparent: true, opacity: 0.95 })
+    const steel = new THREE.MeshBasicMaterial({ color: LOOK.jarvis.armour.clone(), transparent: true, opacity: 0.88 })
+    const gold = new THREE.LineBasicMaterial({ color: LOOK.jarvis.edge.clone(), transparent: true, opacity: 0.95 })
     const iris = new THREE.Group()
     const blades = [...Array(8)].map((_, i) => {
       const hinge = new THREE.Group()
@@ -134,6 +134,22 @@ export default function Scene({ live, performanceMode }) {
     })
     orb.add(iris)
     let shut = 0
+
+    // Friday's heart is not a machine but a crystal: a lattice in a lattice, with three sparks around it
+    const crystal = new THREE.Group()
+    const lattices = [[1.95, 1], [1.4, 0]].map(([size, detail]) => {
+      const lattice = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.IcosahedronGeometry(size, detail)), new THREE.LineBasicMaterial({ color: accent, transparent: true, opacity: 0.85 }))
+      tinted.push(lattice.material)
+      crystal.add(lattice)
+      return lattice
+    })
+    const sparks = [0, 1, 2].map(() => {
+      const spark = new THREE.Mesh(new THREE.OctahedronGeometry(0.17), new THREE.MeshBasicMaterial({ color: LOOK.friday.edge }))
+      crystal.add(spark)
+      return spark
+    })
+    orb.add(crystal)
+    let change = live.current.persona === 'friday' ? 1 : 0 // 0 is Jarvis, 1 is Friday
 
     // three gimbal rings with tick marks, each turning on its own axis
     const rings = [[3.35, 96, [0.5, 0, 0.2]], [3.6, 60, [-0.4, 0.5, 0]], [3.9, 144, [1.25, 0.1, 0]]].map(([radius, ticks, tilt], n) => {
@@ -209,7 +225,9 @@ export default function Scene({ live, performanceMode }) {
     resize()
 
     const look = { x: 0, y: 0 }
+    let moved = 0
     const move = (e) => {
+      moved = performance.now()
       look.x = e.clientX / window.innerWidth - 0.5
       look.y = e.clientY / window.innerHeight - 0.5
     }
@@ -223,14 +241,21 @@ export default function Scene({ live, performanceMode }) {
     let pulse = live.current.pulse
     let ripple = 1
     let frames = 0
+    let late = 0
     let slow = 0
     let quality = 3 // steps down by itself on a PC that cannot keep up
     let last = performance.now()
     let since = last
+    let due = 0
     const draw = () => {
       frame = requestAnimationFrame(draw)
       const now = performance.now()
-      const dt = Math.min(0.05, (now - last) / 1000)
+      // A screen of 144 Hz would draw this 144 times a second for hours, and hearing and speaking need the same graphics card.
+      const lively = ['listening', 'thinking', 'speaking'].includes(live.current.state) || live.current.busy || ripple < 1 || energy > 0.09 || now - moved < 2500
+      if (document.hidden || now < due) return
+      if (now - due > 25) late += 1
+      due = Math.max(now, due + 1000 / (lively ? (performanceMode ? 24 : 40) : document.hasFocus() && !performanceMode ? 20 : 12))
+      const dt = Math.min(0.1, (now - last) / 1000)
       last = now
       const { level, speech, state, busy, halted, persona, stage } = live.current
       const thinking = state === 'thinking' || busy
@@ -241,7 +266,23 @@ export default function Scene({ live, performanceMode }) {
       uniforms.uTime.value += dt * (halted ? 0.1 : calm ? 0.3 : 1)
       uniforms.uEnergy.value = energy
       uniforms.uTight.value += ((state === 'listening' ? 0.84 : 1) - uniforms.uTight.value) * Math.min(1, dt * 5)
-      accent.lerp(halted ? ALARM : new THREE.Color(ACCENT[persona] || ACCENT.jarvis), Math.min(1, dt * 3))
+      const style = LOOK[persona] || LOOK.jarvis
+      accent.lerp(halted ? ALARM : style.accent, Math.min(1, dt * 3))
+      scene.background.lerp(style.deep, Math.min(1, dt * 3))
+      scene.fog.color.copy(scene.background)
+      gold.color.lerp(style.edge, Math.min(1, dt * 3))
+      change += ((persona === 'friday' ? 1 : 0) - change) * Math.min(1, dt * 4)
+      reactor.visible = change < 0.98
+      reactor.scale.setScalar(Math.max(0.001, 1 - change))
+      crystal.visible = change > 0.02
+      crystal.scale.setScalar(Math.max(0.001, change))
+      lattices[0].rotation.set(spin * 0.5, spin * 0.8, 0)
+      lattices[1].rotation.set(-spin * 0.9, 0, spin * 0.7)
+      sparks.forEach((s, i) => {
+        const a = spin * (1.5 + i * 0.35) + (i * Math.PI * 2) / 3
+        s.position.set(Math.cos(a) * 2.15, Math.sin(a) * 2.15 * Math.cos(i * 1.1), Math.sin(a) * 2.15 * Math.sin(i * 1.1))
+        s.scale.setScalar(1 + energy * 1.5)
+      })
       tinted.forEach((m) => m.color.copy(accent))
 
       reactor.rotation.set(Math.sin(spin * 0.4) * 0.22, Math.cos(spin * 0.33) * 0.28, spin * 0.25)
@@ -251,13 +292,14 @@ export default function Scene({ live, performanceMode }) {
         c.scale.z = 1 + lit * 0.5
       })
       shut += ((state === 'listening' ? 1 : 0) - shut) * Math.min(1, dt * 9)
-      steel.color.lerp(halted ? ALARM : ARMOUR, Math.min(1, dt * 3))
-      iris.rotation.set(Math.sin(spin * 0.4) * 0.12, Math.cos(spin * 0.33) * 0.16, -spin * 0.42)
+      steel.color.lerp(halted ? ALARM : style.armour, Math.min(1, dt * 3))
+      iris.rotation.set(Math.sin(spin * 0.4) * 0.12, Math.cos(spin * 0.33) * 0.16, spin * 0.42 * (change * 2.4 - 1))
       blades.forEach((b, i) => {
         const kick = state === 'speaking' ? speech * 0.7 * (0.5 + 0.5 * Math.sin(uniforms.uTime.value * 9 + i * 2.4)) : thinking ? 0.12 + 0.12 * Math.sin(spin * 4 + i * 0.8) : 0.05
         const out = kick - shut * 0.24
         b.position.set(Math.cos(0.36) * out, Math.sin(0.36) * out, 0)
         b.rotation.z = shut * 0.3
+        b.rotation.y = change * 0.95 // Friday's blades open like petals
       })
       rings[0].rotation.z = spin * 0.5
       rings[1].rotation.y = 0.5 + spin * 0.36
@@ -282,7 +324,7 @@ export default function Scene({ live, performanceMode }) {
       if (now - since > 1000) {
         const fps = Math.round((frames * 1000) / (now - since))
         document.documentElement.dataset.fps = String(fps)
-        slow = fps < 50 && now - since < 1500 && !document.hidden ? slow + 1 : 0 // a longer gap means the window was asleep
+        slow = late > frames / 2 && now - since < 1500 ? slow + 1 : 0 // a longer gap means the window was asleep
         if (slow >= 4 && quality > 1) {
           quality -= 1
           slow = 0
@@ -293,7 +335,7 @@ export default function Scene({ live, performanceMode }) {
             resize()
           }
         }
-        frames = 0
+        frames = late = 0
         since = now
       }
     }

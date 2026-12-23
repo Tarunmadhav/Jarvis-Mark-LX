@@ -1,5 +1,6 @@
 // The middle of the room: whatever JARVIS is showing right now.
 import { lazy, Suspense } from 'react'
+import Money from './Money.jsx'
 import Plot from './Plot.jsx'
 
 const Viewer = lazy(() => import('./Viewer.jsx'))
@@ -56,6 +57,7 @@ export default function Stage({ show, command, token, accent, send }) {
   const { kind, data } = show
   if (kind === 'model') return <Suspense fallback={<p className="hint">Loading the viewer</p>}><Viewer model={data} command={command} token={token} accent={accent} /></Suspense>
   if (kind === 'plot') return <Plot data={data} />
+  if (kind === 'money') return <Money data={data} />
   if (kind === 'diagnostics') return <Diagnostics d={data} send={send} />
   if (kind === 'scan') return <div className="scan"><img src={`data:image/jpeg;base64,${data.image}`} alt="Picture just taken by the camera" /><i /></div>
   if (kind === 'pairing') return <div className="pairing"><b>{data.code}</b><p>Send this code to your bot in Telegram. It works once, for five minutes.</p></div>

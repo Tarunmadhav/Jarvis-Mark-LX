@@ -5,12 +5,15 @@ import os
 import re
 import subprocess
 import time
+import unicodedata
 import uuid
+from functools import partial
 
 import psutil
 
 from .bus import ActionError, Agent, Context, Denied, Message, Tier, action
 from .config import DATA, ROOT, redact
+from .plain import NAME_TOO
 
 APPROVE = {"confirm", "yes", "yeah", "yep", "yes please", "please do", "sure", "approve", "approved", "yes confirm", "confirm it",
            "confirmed", "yes do it", "do it", "go ahead", "yes go ahead", "yeah go ahead", "sure go ahead", "ok go ahead", "okay go ahead",
@@ -73,14 +76,14 @@ def bare(url: str) -> str:
     return re.sub(r"^https?://(?:www\.)?", "", str(url).strip().lower()).rstrip("/")
 
 
-def carries_data_out(spec, args: dict, ctx) -> bool:
-    """After a stranger's text has been read, a fresh address is the way it could send private data away."""
+def carries_data_out(spec, args: dict, ctx, agreed=frozenset()) -> bool:
+    """After a stranger's text has been read, a fresh address is the way it could send private data away. `agreed`: those the user gave or said yes to."""
     texts = [str(v) for v in args.values() if isinstance(v, str)]
     if any(t.strip().strip('"').replace("/", "\\").startswith("\\\\") for t in texts):
         return True  # opening a network share hands over the Windows login
     if not spec.egress or not (url := bare(args.get("url", ""))):
         return False
-    known = {bare(u) for u in ctx.urls}
+    known = {bare(u) for u in ctx.urls} | agreed
     return url not in known and url not in ctx.user_text.lower() and not re.fullmatch(r"[\w-]{1,24}\.(?:com|org|net|in|co\.uk|io)", url)
 
 
@@ -136,17 +139,28 @@ NAMES = {name: re.compile(rf"\b(?:{words})\b", re.I) for name, words in {
     "web_task": r"complete|finish|do|course|fill|book|buy|order|apply|website|site|online|sign up|shop"}.items()}
 
 # What a permission doesn't cover, because it can't be put right afterwards or gives someone else a way in.
-NEVER = {"permission_give", "remote_pair", "face_enroll"}
-_STILL = re.compile(r"system or JARVIS folder|passwords or keys|installed program|network path")
+NEVER = {"permission_give", "remote_pair", "face_enroll", "voice_enroll", "voice_forget"}
+PHONE_WAIT = 600  # seconds for an answer from the phone, when nobody is at the PC
+_STILL = re.compile(r"system or JARVIS folder|passwords or keys|installed program|network path|without asking you")
 _SHELLS = {"powershell_run", "input_type", "wintask_create"}
 _GRAVE = re.compile(r"\b(?:remove-\w+|ri|rm|rmdir|rd|del|erase|clear-(?:content|recyclebin|disk|item)|format-volume|format(?:\.com)?\s+[a-z]:|diskpart|initialize-disk|bcdedit|"
                     r"vssadmin|wbadmin|cipher|takeown|icacls|set-(?:executionpolicy|mppreference|acl)|add-mppreference|disable-\w+|uninstall-\w+|net1?\s+(?:user|localgroup)|"
                     r"new-localuser|add-localgroupmember|invoke-expression|iex|downloadstring|invoke-webrequest|iwr|invoke-restmethod|irm|curl|wget|start-bitstransfer|\w+\.webclient|\w+\.tcpclient|reg(?:\.exe)?\s+delete)(?!\w)|\s-e(?:nc?|ncodedcommand)?\s|::delete\(", re.I)
 
 
+_YES = "हाँ|हां|हा|हाँ जी|हां जी|जी हाँ|जी हां|जी|ठीक है|कर दो|हाँ कर दो|हां कर दो|भेज दो|అవును|సరే|చెయ్యి|చేయి|చేయండి|అవును చెయ్యి|పంపు|పంపించు"
+_NO = "नहीं|नही|जी नहीं|ना|न|मत करो|नहीं मत करो|रहने दो|रुको|వద్దు|కాదు|లేదు|వద్దులే|ఆపు"
+
+
 def plain_answer(text: str) -> str:
     if permission(text)[0] == "this":
         return "permission granted"
+    said = re.sub(r"[\s।.,!?]+", " ", unicodedata.normalize("NFC", text)).strip()
+    said = re.sub(rf"^{NAME_TOO} | {NAME_TOO}$", "", said)
+    if said in map(partial(unicodedata.normalize, "NFC"), _YES.split("|")):
+        return "yes"
+    if said in map(partial(unicodedata.normalize, "NFC"), _NO.split("|")):
+        return "no"
     words = " ".join(re.sub(r"[^a-z ]", " ", text.lower().replace("'", "")).split())
     return re.sub(r"^(?:jarvis|friday) | (?:sir|jarvis|friday|please)$", "", words)
 
@@ -170,7 +184,7 @@ def question(spec, args: dict) -> str:
         hours = args.get("hours") or 0
         what = "doing anything" if "everything" in args["actions"] else ", ".join(a.replace("_", " ") for a in args["actions"])
         return f"Stop asking you before {what}, " + (f"for the next {hours:g} hour{'s' * (hours != 1)}" if hours else "from now on")
-    joint = " to " if spec.name == "mail_send" else ": "
+    joint = " to " if spec.name in ("mail_send", "whatsapp_deliver") else ": "
     return f"{what}{joint + value[:70] if value else ''}{more}"
 
 
@@ -187,13 +201,15 @@ class Guard(Agent):
         self.asking: dict | None = None  # the question on screen, for a HUD that opens in the middle of it
         self.procs: set[subprocess.Popen] = set()
         self.free_until = 0.0  # "you have full permission": nothing asks until then, except what NEVER, _STILL and _GRAVE say
+        self.agreed: set[str] = set()  # addresses that the user typed, or said yes to
+        self.on_phone = None  # question -> bool: put it to the paired phone too, set by the remote agent
         self.on_halt: list = []  # thread-safe callbacks: stop speech, release keys
 
     async def check(self, agent: str, spec, args: dict, ctx) -> Tier:
         reply = await self.bus.send(Message("request", agent, "guard", "authorize",
                                             {"action": spec.name, "args": args}, ctx=ctx))
-        if reply.type != "response":
-            raise Denied(reply.payload["error"])
+        if reply.type != "response":  # something that broke is not a "no" from the user, but it doesn't run either
+            raise (Denied if reply.payload.get("denied") else ActionError)(reply.payload["error"])
         return Tier(reply.payload["result"])
 
     async def recheck(self, spec, args, tier, ctx) -> None:
@@ -217,14 +233,18 @@ class Guard(Agent):
             action="str:action name", args="str:arguments")
     async def authorize(self, action, args, ctx=None):
         spec = self.bus.spec(action)
+        if ctx and ctx.guest and action in NEVER:
+            raise Denied("that didn't sound like the user's own voice. They can say it again, type it, or use Settings")
         if action == "permission_give" and not (ctx and ctx.source in ("voice", "text") and permission(ctx.user_text)[0]):
             raise Denied("only the user can give permission, in their own words")
         requester = self.bus.providers[action][0].name
         if self.halted:
             self.audit(requester, action, args, spec.tier, "denied", "kill switch engaged")
             raise Denied("kill switch is engaged; re-arm JARVIS first")
+        if ctx and ctx.source in ("voice", "text") and not ctx.guest:
+            self.agreed |= {bare(u) for u in re.findall(r"https?://\S+", ctx.user_text)}
         tier, reason = await asyncio.to_thread(self.assess, spec, args)  # may touch disk or embeddings
-        leak = bool(ctx and ctx.tainted) and carries_data_out(spec, args, ctx)
+        leak = bool(ctx and ctx.tainted) and carries_data_out(spec, args, ctx, self.agreed)
         if leak:
             reason = "it was asked for after reading outside content, and this address could carry your data out"
         around = bool(ctx and ctx.refused and spec.tier != Tier.READ)  # a model may look for another way round a "no"
@@ -240,13 +260,15 @@ class Guard(Agent):
                     ctx.refused = True
                 self.audit(requester, action, args, tier, "denied", "not approved")
                 raise Denied(f"the user did not approve {action}")
+            if spec.egress and args.get("url"):
+                self.agreed.add(bare(args["url"]))
         if self.halted:
             raise Denied("kill switch is engaged")
         return int(tier)
 
     def permitted(self, spec, args, reason, ctx, optional) -> bool:
         """Has the person said, in their own words, that this needs no question?"""
-        if not ctx or ctx.source not in ("voice", "text") or ctx.refused or spec.name in NEVER:
+        if not ctx or ctx.guest or not ctx.standing and ctx.source not in ("voice", "text") or ctx.refused or spec.name in NEVER:
             return False
         if not (ctx.granted or time.time() < self.free_until or spec.name in self.cfg["permissions"]["granted"]):
             return False
@@ -278,14 +300,24 @@ class Guard(Agent):
             self.bus.publish("confirm", self.asking, self.name)
             approved = False
             try:
-                approved = await asyncio.wait_for(future, timeout)
-            except asyncio.TimeoutError:
-                pass
+                while not future.done() and (left := self.asking["until"] - time.time()) > 0:
+                    await asyncio.wait({future}, timeout=left)
+                if not future.done() and self.on_phone and self.on_phone(self.asking):  # nobody is at the PC
+                    self.asking.update(timeout=PHONE_WAIT, until=time.time() + PHONE_WAIT)
+                    self.bus.publish("confirm_waits", {"id": cid, "timeout": PHONE_WAIT, "phone": True}, self.name)
+                    await asyncio.wait({future}, timeout=PHONE_WAIT)
+                approved = future.done() and future.result()
             finally:
                 self.pending.pop(cid, None)
                 self.asking = None
                 self.bus.publish("confirm_done", {"id": cid, "approved": approved}, self.name)
             return approved
+
+    def more_time(self):
+        """They were asked to say it again: the clock starts anew, once per question."""
+        if self.asking and not self.asking.get("again"):
+            self.asking.update(again=True, until=time.time() + self.asking["timeout"])
+            self.bus.publish("confirm_waits", {"id": self.asking["id"], "timeout": self.asking["timeout"]}, self.name)
 
     def answer(self, cid: str, approved: bool):
         if cid in self.pending and not self.pending[cid][0].done():

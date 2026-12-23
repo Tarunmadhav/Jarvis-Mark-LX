@@ -2,24 +2,39 @@
 import random
 import re
 
+from .plain import LANGUAGES
+
 VOICE_DESIGN = ("Calm, warm, male British voice, mid-30s, unhurried, dry wit, friendly and conversational, "
                 "slightly low register.")
+# Two characters, two minds: each has its own order of AI services (routes in config.py), manner, voice, pace and look (ui/src).
 PERSONAS = {
     "jarvis": {
         "name": "Jarvis", "design": VOICE_DESIGN,
-        "kokoro": {"bm_george": 0.55, "bm_lewis": 0.45},  # a blend of presets: nobody's real voice
+        "kokoro": {"bm_george": 0.55, "bm_lewis": 0.45}, "accent": "en-gb",  # a blend of presets: nobody's real voice
+        "abroad": {"hi": "hm_omega", "te": "te_IN-venkatesh-medium"},
+        "pace": 0.97, "sentences": 3, "warmth": 0.3,
         "character": "calm, capable and quietly funny, with understated British manners",
+        "manner": "You think before you speak, then say it in two sentences: the answer, and the one thing behind it that they'd want to know. Then stop. A single paragraph, never a list of offers.",
+        "about": "Thorough. Thinks with the biggest models, on NVIDIA first, and explains a little more.",
+        "hello": "Everything's up and running.",
     },
     "friday": {
         "name": "Friday",
         "design": "Bright, warm, female Irish voice, late 20s, quick and easy-going, playful, clear and direct.",
-        "kokoro": {"bf_emma": 0.7, "bf_isabella": 0.3},
+        "kokoro": {"af_heart": 0.65, "af_bella": 0.35}, "accent": "en-us",
+        "abroad": {"hi": "hf_alpha", "te": "te_IN-padmavathi-medium"},
+        "pace": 1.1, "sentences": 2, "warmth": 0.5,
         "character": "quick, breezy and direct, with an easy laugh and no fuss",
+        "manner": "You're the fast one. One short sentence is usually enough, casual and upbeat, and you get straight to it.",
+        "about": "Fast. Thinks with quick models, on Groq first, and keeps it short.",
+        "hello": "I'm on, let's go.",
     },
 }
 ACKS = {
-    "act": ["On it.", "Right away.", "Doing that now.", "Right, one moment."],
-    "look": ["Let me look.", "One moment.", "Having a look.", "Checking now.", "Bear with me."],
+    "jarvis": {"act": ["On it.", "Right away.", "Doing that now.", "Right, one moment."],
+               "look": ["Let me look.", "One moment.", "Having a look.", "Checking now.", "Bear with me."]},
+    "friday": {"act": ["On it!", "Yep, doing it.", "Got it.", "You bet."],
+               "look": ["One sec.", "Let me see.", "Checking.", "Hang on."]},
 }
 BACKCHANNELS = ["Mm.", "Right.", "Mm-hm."]
 
@@ -30,6 +45,7 @@ How you talk (your words are spoken aloud):
 - Speak in sentences, never a bare number or word: "That's 441." Use commas and full stops, not dashes.
 - With readings or lists, say what matters and leave out whatever is normal.
 - {address}
+- {manner}
 - Dry, light humour when it fits. Never joke about something they care about or are worried about.
 - Say the answer first. No preamble, no recap of the request, and no closing offer unless it is truly useful.
 - Never say: "As an AI", "I'd be happy to help", "Certainly!", "Great question", "I hope this helps", "How can I assist you", "Is there anything else".
@@ -55,6 +71,7 @@ _ROBOTIC = [re.compile(p, re.I) for p in (
     r"\bas an? (?:ai|artificial intelligence|language model|virtual assistant|assistant)\b",
     r"\bi(?:'d| would|'m| am) (?:be )?(?:more than )?(?:happy|glad|delighted) to (?:help|assist)\b",
     r"\b(?:i )?hope (?:this|that) helps\b", r"\b(?:great|good|excellent) question\b",
+    r"\b(?:does|did) (?:that|this) (?:answer your question|help|make sense)\?",
     r"\bhow (?:can|may) i (?:help|assist)(?: you)?\b",
     r"\b(?:is there )?anything else (?:i can|you(?:'d| would)? (?:like|need))\b",
     r"\b(?:just )?let me know if (?:you|there)(?:'s| is| need| want|'d| would| have)?\b.*\b(?:else|help|anything|assist|questions)\b",
@@ -62,7 +79,7 @@ _ROBOTIC = [re.compile(p, re.I) for p in (
     r"\banything (?:else )?i can (?:help|do)\b", r"^(?:so,? )?what(?:'s| is) on your mind\?",
 )]
 _FILLER = re.compile(r"^(?:certainly|absolutely|of course|sure thing|sure)[!,.]\s+", re.I)
-SENTENCE = re.compile(r".+?(?:[.!?]+[\"')\]]*(?=\s|$)|$)\s*", re.S)
+SENTENCE = re.compile(r".+?(?:[.!?।]+[\"')\]]*(?=\s|$)|$)\s*", re.S)
 DETAIL = re.compile(r"\b(detail|explain|why|how do|how does|how can|tell me (?:all|more)|everything|list|read (?:it|me|out|the|my)|full|"
                     r"step by step|brief(?:ing)?|summar|story|walk me through|compare|status|diagnostic)", re.I)
 WEARY = re.compile(r"\b(tired|exhausted|knackered|stressed|overwhelmed|burn(?:t|ed) out|worn out|rough (?:day|night|week)|"
@@ -78,7 +95,11 @@ def address_rule(address: str) -> str:
 
 def system_prompt(cfg) -> str:
     p = PERSONAS[cfg["persona"]["active"]]
-    return SYSTEM.format(name=p["name"], character=p["character"], address=address_rule(cfg["persona"]["address"]))
+    own = LANGUAGES[cfg["voice"]["language"]]["name"]
+    tongue = (f"\n\nThey speak {own} as well as English, often mixed. Answer in the language of their last message, in simple everyday words. Write {own} in its own letters and never "
+              "in Latin ones, because your voice reads them. Tools get names, files and searches the way the PC writes them, usually in English. "
+              "What they said was written down by a machine that spells by ear, so read odd words aloud to yourself before you give up on them.") if own != "English" else ""
+    return SYSTEM.format(name=p["name"], character=p["character"], manner=p["manner"], address=address_rule(cfg["persona"]["address"])) + tongue
 
 
 def robotic(sentence: str) -> bool:
@@ -108,12 +129,12 @@ def spoken_part(text: str, asked: str = "", limit: int = 3) -> str:
     return "".join(SENTENCE.findall(" ".join(text.split()))[:limit]).strip()[:420]
 
 
-def acknowledge(kind: str, last: str = "") -> str:
-    return random.choice([a for a in ACKS[kind] if a != last])
+def acknowledge(kind: str, last: str = "", who: str = "jarvis") -> str:
+    return random.choice([a for a in ACKS[who][kind] if a != last])
 
 
 def greeting(cfg, hour: int) -> str:
     part = "morning" if 4 <= hour < 12 else "afternoon" if 12 <= hour < 18 else "evening"
-    who = cfg["persona"]["address"]
+    who, hello = cfg["persona"]["address"], PERSONAS[cfg["persona"]["active"]]["hello"]
     late = " Burning the midnight oil, I see." if hour < 4 or hour >= 23 else ""
-    return f"Good {part}{', ' + who if who else ''}. Everything's up and running.{late}"
+    return f"Good {part}{', ' + who if who else ''}. {hello}{late}"

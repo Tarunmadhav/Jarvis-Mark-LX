@@ -94,7 +94,8 @@ async def run(cfg, args):
     else:
         console(app, loop, stop)
     hotkeys = Hotkeys([(cfg["hotkeys"]["kill"], app.guard.trip),
-                       (cfg["voice"]["ptt_hotkey"], app.voice.push_to_talk)])
+                       (cfg["voice"]["ptt_hotkey"], app.voice.push_to_talk),
+                       (cfg["hotkeys"]["selection"], app.pick_selection)])
     hotkeys.start()
     hotkeys.ready.wait(5)
     for problem in hotkeys.failed:

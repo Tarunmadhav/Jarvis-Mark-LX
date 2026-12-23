@@ -1,7 +1,7 @@
 // Line chart for maths and simulations: crosshair, legend, and the same numbers as a table.
 import { useMemo, useRef, useState } from 'react'
 
-const HUES = ['#3987e5', '#d95926', '#199e70', '#c98500'] // checked for colour-blind separation on this background
+const HUES = ['#3987e5', '#c98500', '#9085e9', '#199e70'] // checked for colour-blind separation on this background
 const [W, H, L, R, T, B] = [720, 360, 56, 16, 14, 40]
 
 export function ticks(lo, hi, count = 6) {

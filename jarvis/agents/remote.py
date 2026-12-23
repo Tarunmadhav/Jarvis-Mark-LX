@@ -1,6 +1,8 @@
 """Remote agent: reach JARVIS from a phone through a private Telegram bot. Off until a phone has been paired on this PC."""
 import asyncio
 import hmac
+import io
+import re
 import secrets
 import time
 
@@ -8,10 +10,15 @@ import httpx
 
 from ..bus import Agent, ActionError, Tier, action
 from ..config import get_secret, trusted
+from ..plain import explain
+
+
+LONG = 300  # seconds of work after which the phone hears that it is finished
 
 
 class RemoteAgent(Agent):
     name = "remote"
+    ears = None  # speech recognition for voice messages, set by the app
 
     def __init__(self, bus, on_command, stop_turns):
         super().__init__(bus)
@@ -30,6 +37,8 @@ class RemoteAgent(Agent):
         self.bus.subscribe("confirm", self._on_confirm)
         self.bus.subscribe("confirm_done", self._on_confirm_done)
         self.bus.subscribe("alert", self._on_alert)
+        self.bus.subscribe("reply", self._on_reply)
+        self.bus.guard.on_phone = self._ask
         self.bus.spawn(self._loop(), guard_exempt=True)
 
     async def _call(self, method: str, **params) -> dict | list:
@@ -90,7 +99,11 @@ class RemoteAgent(Agent):
             return
         message = update.get("message") or {}
         chat, text = message.get("chat", {}), str(message.get("text", "")).strip()
-        if chat.get("type") != "private" or not text:
+        note = message.get("voice") or message.get("audio")
+        if chat.get("type") != "private" or not (text or note):
+            return
+        if note and self.me and chat["id"] == self.me:
+            self.bus.spawn(self._hear(note))
             return
         if self.me and chat["id"] == self.me:
             if text.lower() in ("/kill", "/stop"):
@@ -112,6 +125,32 @@ class RemoteAgent(Agent):
                     self.bus.publish("alert", {"level": "warning", "title": "Pairing cancelled", "message": "Someone sent my phone bot five wrong codes, so I stopped pairing."}, self.name)
         # Anyone else gets no answer at all, so the bot does not reveal what it is.
 
+    async def _hear(self, note: dict):
+        """A voice message: written down on this PC, then handled like a typed one."""
+        try:
+            if note.get("duration", 0) > 180 or note.get("file_size", 0) > 10_000_000:
+                raise ActionError("that message is too long. Keep it under three minutes")
+            place = (await self._call("getFile", file_id=note["file_id"]))["file_path"]
+            sound = await self._download(place)
+            text = await asyncio.to_thread(lambda: " ".join(p.text.strip() for p in self.ears.write_down(io.BytesIO(sound))[0]))
+            if not re.search(r"\w", text):
+                raise ActionError("I couldn't make out any words in that")
+        except Exception as e:
+            self._send(text=f"Sorry, {explain(e)}")
+            return
+        self._send(text=f"I heard: {text[:500]}")
+        await self._run(text)
+
+    async def _download(self, place: str) -> bytes:
+        """The address holds the bot token, so errors must never carry it."""
+        try:
+            async with httpx.AsyncClient(timeout=40, verify=trusted()) as web:
+                r = await web.get(f"https://api.telegram.org/file/bot{get_secret('TELEGRAM_BOT_TOKEN')}/{place}")
+                r.raise_for_status()
+                return r.content
+        except httpx.HTTPError as e:
+            raise ActionError(f"I couldn't fetch that from Telegram ({type(e).__name__})") from None
+
     async def _run(self, text: str):
         reply = await self.on_command(text[:2000], "remote")
         await self._call("sendMessage", chat_id=self.me, text=(reply or "Done.")[:4000])
@@ -125,19 +164,32 @@ class RemoteAgent(Agent):
         return self.bus.spawn(go())
 
     def _on_confirm(self, _t, event):
-        if event.get("source") == "remote" and self.me:
+        if event.get("source") == "remote":  # everything else is asked at the PC first
+            self._ask(event)
+
+    def _ask(self, event) -> bool:
+        """Put a question to the paired phone. False if there is none."""
+        if not self.me or not self.cfg["remote"]["enabled"] and event.get("source") != "remote":
+            return False
+        if event["id"] not in self.shown:
             self.shown[event["id"]] = 1
             paths = event["args"].get("path")
             every = "\n" + "\n".join(p[-180:] for p in map(str, paths)) if isinstance(paths, list) and len(paths) > 1 else ""  # no yes to something not shown
             self._send(text=f"{event['question']}?{every}"[:4000], reply_markup={"inline_keyboard": [[
                 {"text": "Yes, do it", "callback_data": f"y:{event['id']}"}, {"text": "No", "callback_data": f"n:{event['id']}"}]]})
+        return True
+
+    def _on_reply(self, _t, event):
+        """A long job is done, and they may have left the PC long ago."""
+        if event.get("took", 0) > LONG and event.get("source") != "remote" and self.me and self.cfg["remote"]["enabled"]:
+            self._send(text=f"Done with: {event['asked'][:200]}\n\n{'It is on the screen of your PC.' if event.get('private') else event['text']}"[:4000])
 
     def _on_confirm_done(self, _t, event):
         if self.shown.pop(event["id"], None):
             self._send(text="Right, doing it." if event["approved"] else "Left alone.")
 
     def _on_alert(self, _t, event):
-        if event["level"] == "critical" and self.me and self.cfg["remote"]["enabled"] and not self.bus.guard.halted:
+        if (event["level"] == "critical" or event.get("phone")) and self.me and self.cfg["remote"]["enabled"] and not self.bus.guard.halted:
             self._send(text=f"{event['title']}. {event['message']}"[:1000])
 
     def _on_halted(self, _t, event):

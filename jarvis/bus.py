@@ -40,6 +40,10 @@ class Context:
     stopped: bool = False  # the person called this request off: nothing more may start
     urls: set = field(default_factory=set)
     busy: int = 0  # actions running for it right now
+    guest: bool = False  # it was said in a voice that isn't the owner's: done as usual, but no permission comes from it
+    standing: bool = False  # a routine that the person set up together with their permission; user_text holds their words
+    private: bool = False  # the answer holds something no AI service may see, such as bank figures: it is shown, and not kept in the conversation
+    now: str = ""  # what it is doing at this moment, for the screen
     said_no: set = field(default_factory=set)  # exact calls the person refused, so the same question never comes twice
 
 
@@ -122,7 +126,7 @@ def tool_schema(spec: Spec) -> dict:
             "parameters": {"type": "object", "properties": props, "required": required}}}
 
 
-NOISY = {"audio_level", "token", "stats", "agent_status", "camera_frame", "scan", "plot", "unsure", "voice_started"}  # UI telemetry and talk in the room, not logged
+NOISY = {"audio_level", "token", "stats", "agent_status", "camera_frame", "scan", "plot", "unsure", "voice_started", "progress", "notes", "money"}  # UI telemetry and talk in the room, not logged
 
 
 class Agent:

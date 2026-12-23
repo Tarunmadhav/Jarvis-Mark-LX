@@ -1,21 +1,26 @@
 """Wires the agents together."""
 import asyncio
+import threading
 import time
 
 from .plain import explain, plain
 from .agents.automation import AutomationAgent
 from .agents.browser import BrowserAgent
+from .agents.screen import ScreenAgent
 from .agents.camera import CameraAgent
+from .agents.chat import ChatAgent
 from .agents.google import GoogleAgent
 from .agents.home import HomeAgent
 from .agents.lab import LabAgent
 from .agents.media import MediaAgent
 from .agents.memory import MemoryAgent
 from .agents.monitor import MonitorAgent
+from .agents.office import OfficeAgent
 from .agents.orchestrator import STOP, Orchestrator, clean
 from .agents.remote import RemoteAgent
 from .agents.research import BackupSearchAgent, ResearchAgent
 from .agents.sentinel import SentinelAgent
+from .agents.study import StudyAgent
 from .agents.system import SystemAgent
 from .agents.vision import VisionAgent
 from .agents.voice import VoiceAgent
@@ -40,7 +45,7 @@ class App:
         BackupSearchAgent(bus)
         VisionAgent(bus, self.llm)
         self.monitor = MonitorAgent(bus)
-        self.automation = AutomationAgent(bus)
+        self.automation = AutomationAgent(bus, self.llm)
         GoogleAgent(bus)
         MediaAgent(bus)
         self.browser = BrowserAgent(bus, self.llm)
@@ -52,7 +57,16 @@ class App:
         self.voice = VoiceAgent(bus, self.orchestrator.handle)
         self.voice.judge = self.orchestrator.addressed
         self.remote = RemoteAgent(bus, self.orchestrator.handle, self.orchestrator.stop_turns)
-        self.automation.runner = self.home.runner = lambda step: self.orchestrator.handle(step, "routine")
+        self.study = StudyAgent(bus, self.llm, self.memory, self.voice.ears)
+        self.study.voice = self.voice
+        OfficeAgent(bus, self.llm)
+        ChatAgent(bus, self.system)
+        self.screen = ScreenAgent(bus, self.llm, self.system)
+        self.orchestrator.quizzing = self.study.question
+        self.orchestrator.picked = self.system.fresh_pick
+        self.remote.ears = self.voice.ears
+        self.automation.runner = self.home.runner = lambda step, words="": self.orchestrator.handle(step, "routine", words)
+        self.automation.stop_job = self.orchestrator.stop_job
 
     async def start(self):
         await self.bus.start()
@@ -76,9 +90,12 @@ class App:
             self.bus.publish("notice", {"text": "Memory is ready."})
             await asyncio.to_thread(self.orchestrator.pick_tools, "hello")  # these two make the first request slow otherwise
             await asyncio.to_thread(self.lab._math, kind="plot", expression="sin(x)", low=0, high=1)
+            self.screen.thread.submit(int)  # and this the first job in a window
         except Exception as e:
             self.bus.publish("error", {"message": "I couldn't load my memory, so I won't remember things for now. " + explain(e),
                                         "detail": repr(e)})
+
+        self.browser.unfinished()
 
     async def stop(self):
         self.voice.close()
@@ -88,6 +105,15 @@ class App:
         await self.browser.close()
         await self.llm.close()
         self.db.close()
+
+    def pick_selection(self):
+        """The hotkey for selected text: take it, show it, and listen for what to do with it. Called from the hotkey thread."""
+        def go():
+            picked = {} if self.guard.halted else self.system.pick()
+            self.voice._emit("selection", {"text": picked.get("text", "")[:300], "title": picked.get("title", "")})
+            if picked:
+                self.voice.listen()
+        threading.Thread(target=go, daemon=True, name="selection").start()
 
     def submit(self, text: str, source: str = "text"):
         """A typed or spoken line: the answer to a pending confirmation, or a new request."""

@@ -20,6 +20,7 @@ import win32process
 from ..bus import Agent, ActionError, Tier, action
 from ..config import ROOT
 from ..guard import norm_path
+from ..hotkeys import is_down
 from .files import FileActions
 from .media import site_for
 
@@ -54,6 +55,8 @@ def windows() -> list[tuple[int, str, str]]:
 
 
 def find_windows(name: str) -> list[tuple[int, str, str]]:
+    if not name.strip():
+        return []  # nothing is part of every title
     n = ALIASES.get(name.lower().strip(), name.lower().strip())
     short = name.lower().strip().replace(" ", "")
     return [w for w in windows() if n in w[1].lower() or short in w[2].lower().replace(".exe", "")]
@@ -67,6 +70,8 @@ def focus(hwnd: int) -> None:
     win32api.keybd_event(win32con.VK_MENU, 0, 0, 0)  # lifts Windows' foreground lock
     try:
         win32gui.SetForegroundWindow(hwnd)
+    except win32gui.error:
+        pass  # Windows may refuse; whoever types or clicks next checks which window is in front
     finally:
         win32api.keybd_event(win32con.VK_MENU, 0, win32con.KEYEVENTF_KEYUP, 0)
 
@@ -74,6 +79,11 @@ def focus(hwnd: int) -> None:
 SHELLS = {"cmd.exe", "powershell.exe", "pwsh.exe", "windowsterminal.exe", "openconsole.exe", "conhost.exe", "wt.exe", "mintty.exe"}
 HEAVY_BUTTON = re.compile(r"\b(send|pay|buy|purchase|order|checkout|subscribe|transfer|delete|remove|erase|format|uninstall|reset|"
                           r"sign out|log ?out|deactivate|publish|post|submit|confirm|agree|accept)\b", re.I)
+
+
+def heavy(label: str) -> bool:
+    """A button to ask about: it does something that counts, or it is in letters that the list above can't read (Hindi, Telugu, Chinese)."""
+    return bool(HEAVY_BUTTON.search(label)) or any(c.isalpha() and ord(c) > 0x24F for c in label)
 
 
 def is_own(hwnd: int, title: str) -> bool:
@@ -84,6 +94,14 @@ def is_own(hwnd: int, title: str) -> bool:
         return norm_path(psutil.Process(win32process.GetWindowThreadProcessId(hwnd)[1]).exe()).startswith(norm_path(ROOT) + os.sep)
     except (psutil.Error, OSError, win32process.error):
         return False
+
+
+def program(hwnd: int) -> str:
+    """The name of the program a window belongs to, like notepad.exe."""
+    try:
+        return psutil.Process(win32process.GetWindowThreadProcessId(hwnd)[1]).name().lower()
+    except (psutil.Error, OSError, ValueError, OverflowError, win32process.error):  # for a window that is gone, Windows gives any number
+        return ""
 
 
 def input_risk(args):
@@ -98,7 +116,7 @@ def input_risk(args):
 
 
 def click_risk(args):
-    if HEAVY_BUTTON.search(str(args.get("name", ""))):
+    if heavy(str(args.get("name", ""))):
         return Tier.DESTRUCTIVE, "that button may send, buy or delete something"
     return input_risk(args)
 
@@ -125,6 +143,7 @@ class SystemAgent(FileActions, Agent):
         super().__init__(bus)
         self.llm = llm
         self._apps: dict[str, str] = {}
+        self.picked: dict = {}  # the text they selected and pressed the keys for: text, window and when
 
     def apps(self) -> dict[str, str]:
         if not self._apps:
@@ -171,6 +190,9 @@ class SystemAgent(FileActions, Agent):
     def window_focus(self, name):
         hwnd, title, _ = self._window(name)
         focus(hwnd)
+        time.sleep(0.15)
+        if win32gui.GetForegroundWindow() != hwnd:
+            raise ActionError(f"Windows wouldn't let me bring '{title}' to the front. Click on it once in the taskbar")
         return f"Focused {title}"
 
     @action(Tier.MODIFY, "Minimise, maximise, restore or move/resize a window", hands=True, name="str:window title or app name",
@@ -202,22 +224,25 @@ class SystemAgent(FileActions, Agent):
 
     # -- clipboard -------------------------------------------------------------------
     @staticmethod
-    def _clipboard(write: str | None = None) -> str:
-        for attempt in range(5):
+    def _open_clipboard() -> None:
+        for attempt in range(5):  # another program may have it open for a moment
             try:
-                win32clipboard.OpenClipboard()
-                break
+                return win32clipboard.OpenClipboard()
             except Exception:
                 if attempt == 4:
                     raise
                 time.sleep(0.05)
+
+    @staticmethod
+    def _clipboard(write: str | None = None) -> str:
+        SystemAgent._open_clipboard()
         try:
             if write is None:
                 if not win32clipboard.IsClipboardFormatAvailable(win32con.CF_UNICODETEXT):
                     return ""
                 return win32clipboard.GetClipboardData(win32con.CF_UNICODETEXT)
             win32clipboard.EmptyClipboard()
-            win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, write)
+            win32clipboard.SetClipboardText(write, win32con.CF_UNICODETEXT)  # SetClipboardData takes "10000" for the number of a handle, and fails
             return write
         finally:
             win32clipboard.CloseClipboard()
@@ -230,6 +255,96 @@ class SystemAgent(FileActions, Agent):
     def clipboard_write(self, text):
         self._clipboard(text)
         return f"Copied {len(text)} characters to the clipboard."
+
+    # -- selected text -------------------------------------------------------------------
+    def _selection(self) -> str:
+        """What is selected in the window in front. Asks the program first; only if it doesn't know, copies it and puts the clipboard back."""
+        import uiautomation as auto
+        with auto.UIAutomationInitializerInThread():
+            try:
+                field = auto.GetFocusedControl()
+                if field and field.IsPassword:
+                    return ""
+                pattern = field and field.GetPattern(auto.PatternId.TextPattern)
+                if text := "\n".join(r.GetText(20000) for r in pattern.GetSelection()).strip() if pattern else "":
+                    return text
+            except Exception:  # many programs answer this badly
+                pass
+        hwnd = win32gui.GetForegroundWindow()
+        if program(hwnd) in SHELLS:  # there Ctrl+C stops whatever is running
+            return ""
+        keep, before = self._formats(), win32clipboard.GetClipboardSequenceNumber()
+        self._gui().hotkey("ctrl", "c")
+        for _ in range(12):
+            time.sleep(0.05)
+            if win32clipboard.GetClipboardSequenceNumber() != before:
+                break
+        else:
+            return ""  # nothing was selected, so nothing changed
+        time.sleep(0.05)
+        text = self._clipboard()
+        self._formats(keep)
+        return text.strip()
+
+    def _formats(self, keep: dict | None = None) -> dict:
+        """The text and picture on the clipboard, or put them back.
+        shortcut: copied files are not kept. Add CF_HDROP when someone misses them."""
+        self._open_clipboard()
+        try:
+            if keep is None:
+                return {f: win32clipboard.GetClipboardData(f) for f in (win32con.CF_UNICODETEXT, win32con.CF_DIB) if win32clipboard.IsClipboardFormatAvailable(f)}
+            win32clipboard.EmptyClipboard()
+            for f, data in keep.items():
+                win32clipboard.SetClipboardText(data, f) if f == win32con.CF_UNICODETEXT else win32clipboard.SetClipboardData(f, data)
+            return keep
+        finally:
+            win32clipboard.CloseClipboard()
+
+    def pick(self) -> dict:
+        """The hotkey: remember what is selected, for the next thing they say. Blocking."""
+        for _ in range(40):  # their fingers are still on the keys, which would turn Ctrl+C into something else
+            if not any(is_down(k) for k in (0x10, 0x11, 0x12, 0x5B, 0x5C)):
+                break
+            time.sleep(0.05)
+        hwnd = win32gui.GetForegroundWindow()
+        title = win32gui.GetWindowText(hwnd)
+        text = "" if is_own(hwnd, title) else self._selection()
+        self.picked = {"text": text[:20000], "hwnd": hwnd, "title": title, "at": time.monotonic()} if text else {}
+        return self.picked
+
+    def fresh_pick(self) -> dict:
+        return self.picked if self.picked and time.monotonic() - self.picked["at"] < 120 else {}
+
+    @action(Tier.READ, "Read the text the user has selected (highlighted) in the window in front of them: for explain this, translate this, make this shorter", untrusted=True)
+    def selection_read(self):
+        text = (self.fresh_pick() or self.pick()).get("text")
+        if not text:
+            raise ActionError("I can't see any selected text. Select it and ask again, or copy it and say: what is on my clipboard")
+        return text
+
+    @action(Tier.MODIFY, "Replace the text the user has selected with a better version, in the window it is in (after: make this polite, fix the spelling, translate this and put it back)", hands=True,
+            escalate="_replace_risk", text="str:the whole new text and nothing else")
+    def selection_replace(self, text):
+        picked = self.fresh_pick()
+        if not picked or not win32gui.IsWindow(picked["hwnd"]):
+            raise ActionError("I don't know which text you mean any more. Select it and ask again")
+        focus(picked["hwnd"])
+        time.sleep(0.2)
+        if win32gui.GetForegroundWindow() != picked["hwnd"] or self._selection() != picked["text"].strip():
+            self._clipboard(text)
+            return "The old text isn't selected any more, so I haven't touched it. The new one is on your clipboard: paste it with control V."
+        self.bus.guard.check_halted()
+        keep = self._formats()
+        self._clipboard(text)
+        self._gui().hotkey("ctrl", "v")
+        time.sleep(0.3)
+        self._formats(keep)
+        self.picked = {}
+        return f"Done, I've put it in {picked['title']}. Control Z brings the old text back."
+
+    def _replace_risk(self, args):
+        if self.picked and program(self.picked["hwnd"]) in SHELLS:
+            return Tier.DESTRUCTIVE, "typing there runs commands"
 
     # -- keyboard and mouse ------------------------------------------------------------
     def _gui(self):
@@ -323,6 +438,8 @@ class SystemAgent(FileActions, Agent):
             window="str:window title or app name", name="str:the text on the button or link")
     def ui_click(self, window, name):
         import uiautomation as auto
+        if not name.strip():
+            raise ActionError("say which button. ui_list shows what is in that window")
         title = self._target(window)
         with auto.UIAutomationInitializerInThread():
             controls = {c.Name.strip().lower(): c for c in reversed(self._controls(win32gui.GetForegroundWindow()))}
@@ -330,8 +447,8 @@ class SystemAgent(FileActions, Agent):
             key = wanted if wanted in controls else next((k for k in controls if wanted in k), None) \
                 or next(iter(difflib.get_close_matches(wanted, controls, 1, 0.75)), None)
             if not key:
-                raise ActionError(f"I can't see anything called '{name}' in that window")
-            if HEAVY_BUTTON.search(key) and not HEAVY_BUTTON.search(name):  # the real label is heavier than what was approved
+                raise ActionError(f"I can't see anything called '{name}' in that window. Don't guess another name: ui_list shows what is there")
+            if heavy(key) and not heavy(name):  # the real label is heavier than what was approved
                 raise ActionError(f"the closest match is '{key}', so ask me for that by name if you want it pressed")
             self.bus.guard.check_halted()
             control = controls[key]

@@ -6,10 +6,12 @@ import time
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime
 
 import httpx
 
-from .config import get_secret, redact, trusted
+from .config import OWN_SERVICE, get_secret, redact, set_secret, trusted
+from .persona import PERSONAS
 
 LABELS = {"ollama": "the model on this PC", "nim": "NVIDIA", "groq": "Groq", "openrouter": "OpenRouter", "gemini": "Google Gemini",
           "sambanova": "SambaNova", "cohere": "Cohere", "freellmapi": "FreeLLMAPI", "custom": "your own AI service"}
@@ -29,6 +31,17 @@ class LLMError(Exception):
 
 class Overtaken(Exception):
     """Another service answered first."""
+
+
+def why_not(error) -> str:
+    """Why a service didn't answer, for a sentence."""
+    said = str(error)
+    return ("its key was refused" if re.search(r"HTTP 40[13]", said) else "its free limit is used up for now" if "HTTP 429" in said
+            else "it doesn't know that model" if "HTTP 40" in said or "HTTP 422" in said else "it didn't answer")
+
+
+def midnight() -> float:
+    return datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
 
 
 def _cap(text: str) -> str:
@@ -112,19 +125,20 @@ def _args(raw) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-PATIENCE = {"quick": 8, "plan": 20, "vision": 30}  # seconds of silence from a cloud model before it is given up on
-HEAD_START = {"quick": 1.3, "plan": 6}  # and before a second one is asked as well; the first to answer wins
+# "step": one step of a job in a window. The models of "plan", without the long thinking.
+PATIENCE = {"quick": 8, "step": 12, "plan": 20, "vision": 30}  # seconds of silence from a cloud model before it is given up on
+HEAD_START = {"quick": 1.3, "step": 4, "plan": 6}  # and before a second one is asked as well; the first to answer wins
 
 
 def fit(name: str, model: str, task: str, messages: list) -> tuple[dict, list]:
     """Each service's own way of saying "don't think it over at length", and what it can't take."""
     extra = {}
-    if task == "quick":
+    if task in ("quick", "step"):
         if name == "nim":
             extra = {"chat_template_kwargs": {"enable_thinking": False}}
         elif name == "openrouter":  # thinking used up the whole answer: ten seconds, and then nothing
             extra = {"reasoning": {"enabled": False} if "nemotron" in model else {"effort": "low"}}
-        elif name == "cohere":
+        elif name == "cohere" or name == "groq" and "qwen" in model:
             extra = {"reasoning_effort": "none"}
         elif name == "gemini" or "gpt-oss" in model and name in ("groq", "sambanova"):
             extra = {"reasoning_effort": "low"}
@@ -147,16 +161,112 @@ class LLM:
         self.last = ("", "")  # who gave the last answer
         self._stood_in = False
         self._offers: dict[str, tuple[float, list]] = {}
+        self._refused: dict[tuple, set] = {}  # what a service of their own can't take in a request
+        self._day, self._spent = 0.0, {}  # tokens per service since midnight
 
     def available(self, name: str) -> bool:
         p = self.cfg["providers"].get(name)
         return bool(p and p["enabled"] and p["url"] and (not p["key"] or name == "custom" or get_secret(p["key"])))
 
+    # -- the user's own services ------------------------------------------------------------
+    def label(self, name: str) -> str:
+        return LABELS.get(name) or self.cfg["providers"].get(name, {}).get("name") or name.removeprefix("own_").replace("_", " ")
+
+    def _spoken(self) -> dict[str, str]:
+        own = {n: re.escape(p["name"].lower()).replace(r"\ ", "[ -]?") for n, p in self.cfg["providers"].items() if n.startswith("own_")}
+        return {**own, **SPOKEN}  # "Groq 2" before "Groq"
+
+    def named(self, said: str) -> str:
+        """The service of their own that is called this."""
+        return next((n for n, p in self.cfg["providers"].items() if n.startswith("own_") and squash(p["name"]) == squash(said)), "")
+
+    async def add(self, name: str, url: str, key: str, model: str) -> tuple[bool, str, list]:
+        """A service that speaks the OpenAI format. It stays only if it really answers. Without a model it says which there are."""
+        slug = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+        if not slug:
+            return False, "Give it a name, in English letters.", []
+        if self.named(name) or f"own_{slug}" in self.cfg["providers"] or squash(name) in {squash(v) for v in LABELS.values()}:
+            return False, f"There is already one called {name}. Take another name, like {name} 2.", []
+        own, models, works = f"own_{slug}", [], False
+        entry = {**OWN_SERVICE, "name": name, "url": url, "key": f"OWN_KEY_{slug.upper()}" if key else "", "model": model, "enabled": False}  # not for real work yet
+        self.cfg.update_from({"providers": {own: entry}})
+        try:
+            if key:
+                await asyncio.to_thread(set_secret, entry["key"], key)
+            for address in (url, url + "/v1"):
+                self.cfg["providers"][own]["url"] = address
+                try:
+                    models = await self.offers(own)
+                    break
+                except (LLMError, httpx.HTTPError, ValueError) as e:
+                    if isinstance(e, httpx.TransportError):
+                        return False, "Nothing answered at that address. If it's an app on this PC, start it first.", []
+                    if re.search(r"HTTP 40[13]", str(e)):
+                        return False, "The key was refused. Copy all of it, with no spaces.", []
+                    if "HTTP 404" not in str(e) or re.search(r"/v\d", url):
+                        break  # some don't tell their models
+            else:
+                self.cfg["providers"][own]["url"] = url
+            if not model:
+                return False, "It answers. Now pick one of its models." if models else "It doesn't say which models it has, so type the name of one.", sorted(models)[:300]
+            await self.chat([{"role": "user", "content": "Reply with the single word: ready"}], max_tokens=300, exactly=(own, model))
+            works = True
+            self.cfg.update_from({"providers": {own: {"enabled": True}}})
+            return True, f"{name} works. Its key is saved in Windows Credential Manager." if key else f"{name} works.", []
+        except LLMError as e:
+            return False, f"I tried it, but {why_not(e)}.", sorted(models)[:300]
+        finally:
+            if not works:
+                await self.remove(own)
+
+    async def remove(self, own: str) -> None:
+        entry = self.cfg["providers"].pop(own)
+        for choice in (self.cfg["prefer"], *self.cfg["persona"]["brains"].values()):
+            if choice["provider"] == own:
+                choice.update(provider="", model="")
+        self.cfg.save()
+        self._offers.pop(own, None)
+        if entry["key"]:
+            await asyncio.to_thread(set_secret, entry["key"], "")
+
+    # -- counting --------------------------------------------------------------------------
+    def spent(self, name: str) -> int:
+        """Tokens since midnight."""
+        if self._day != (start := midnight()):
+            self._day = start
+            self._spent = {r["provider"]: r["n"] for r in self.db.query("SELECT provider, SUM(prompt_tokens + completion_tokens) n FROM usage WHERE ts >= ? GROUP BY provider", (start,))}
+        return self._spent.get(name, 0)
+
+    def used_up(self, name: str) -> bool:
+        limit = self.cfg["providers"].get(name, {}).get("limit", 0)
+        return bool(limit) and self.spent(name) >= limit
+
+    def usage_totals(self) -> list[dict]:
+        rows = self.db.query("SELECT provider, COUNT(*) calls, SUM(prompt_tokens) prompt, SUM(completion_tokens) completion, SUM(ts >= :today) calls_today, "
+                             "SUM((ts >= :today) * (prompt_tokens + completion_tokens)) today, SUM((ts >= :month) * (prompt_tokens + completion_tokens)) month "
+                             "FROM usage GROUP BY provider ORDER BY today DESC, month DESC", {"today": midnight(), "month": midnight() - 29 * 86400})
+        return [{**r, "label": self.label(r["provider"])} for r in rows]
+
+    def usage_days(self, days: int = 14) -> list[dict]:
+        """One row per day, also for the quiet ones."""
+        found = {r["day"]: r for r in self.db.query("SELECT date(ts, 'unixepoch', 'localtime') day, COUNT(*) calls, SUM(prompt_tokens + completion_tokens) tokens "
+                                                    "FROM usage WHERE ts >= ? GROUP BY day", (midnight() - days * 86400,))}
+        wanted = [datetime.fromtimestamp(midnight() - n * 86400 + 43200).strftime("%Y-%m-%d") for n in reversed(range(days))]
+        return [found.get(day, {"day": day, "calls": 0, "tokens": 0}) for day in wanted]
+
+    # -- whom to ask -------------------------------------------------------------------------
     def chain(self, task: str) -> list[tuple[str, str]]:
+        friday = self.cfg["persona"]["active"] == "friday" and task != "step"  # her services run into their limits per minute, and made up names in a mail
+        task = "plan" if task == "step" else task
         models = self.cfg["models"].get(task, {})
-        chain = [(n, models[n]) for n in self.cfg["routes"].get(task, []) if models.get(n) and self.available(n)]
+        order = friday and self.cfg["friday_routes"].get(task) or self.cfg["routes"].get(task, [])
+        mine = [n for n in self.cfg["providers"] if n.startswith("own_") and task != "vision" and n not in [e.partition(":")[0].strip() for e in order]]
+        at = next((i for i, e in enumerate(order) if e in ("custom", "ollama")), len(order))
+        usual = lambda n: models.get(n) or self.cfg["providers"].get(n, {}).get("model", "")
+        pairs = [(n, own.strip() or usual(n)) for n, _, own in (entry.partition(":") for entry in [*order[:at], *mine, *order[at:]])]
+        chain = [(n, model) for n, model in pairs if model and self.available(n) and not self.used_up(n)]
         name, model = self.cfg["prefer"]["provider"], self.cfg["prefer"]["model"]
-        if task != "vision" and name and (model := model or models.get(name)) and self.available(name):
+        if task != "vision" and name and (model := model or usual(name)) and self.available(name) and not self.used_up(name):
             if name == "ollama":  # picked by hand: then nothing may go out to a cloud service, not even when it is slow or fails
                 return [(name, model)]
             chain = [(name, model), *(c for c in chain if c != (name, model))]
@@ -179,16 +289,19 @@ class LLM:
 
     async def find(self, said: str) -> tuple[str, str]:
         """"Gemini", "the local model" or "GPT OSS 120B on Groq" -> (service, model). An empty model means its usual one."""
-        if (exact := said.split(": ", 1))[0] in LABELS and len(exact) == 2:  # picked from the list on screen
+        if (exact := said.split(": ", 1))[0] in self.cfg["providers"] and len(exact) == 2:  # picked from the list on screen
             return exact[0], exact[1].strip()
+        if own := self.named(said):
+            return own, ""
+        spoken = self._spoken()
         where = re.split(r"\b(?:on|from|with|via)\b", said.lower())[-1]  # "Nemotron on OpenRouter": the service comes last
         said = re.sub(r"\b(?:the|an?|ai|model|brain|please|on|from|with|via)\b", " ", said.lower()).strip(" .!?")
         if AUTOMATIC.fullmatch(said):
             return "", ""
-        named = next((n for part in (where, said) for n, words in SPOKEN.items() if re.search(rf"\b(?:{words})\b", part)), "")
-        rest = re.sub(rf"\b(?:{SPOKEN[named]})\b", " ", said, count=1).strip() if named else said
+        named = next((n for part in (where, said) for n, words in spoken.items() if re.search(rf"\b(?:{words})\b", part)), "")
+        rest = re.sub(rf"\b(?:{spoken[named]})\b", " ", said, count=1).strip() if named else said
         if named and not self.available(named):
-            raise LLMError(f"{_cap(LABELS[named])} isn't set up yet. Add it in Settings, under AI models.")
+            raise LLMError(f"{_cap(self.label(named))} isn't set up yet. Add it in Settings, under AI models.")
         if named and not squash(rest):
             return named, ""
         order = [named] if named else list(dict.fromkeys(n for n, _ in self.chain("quick")))
@@ -199,14 +312,16 @@ class LLM:
                 return name, min(fits, key=len)
         if named and not any(isinstance(m, list) for m in lists):
             return named, ""  # it would not say what it has
-        have = ", ".join(LABELS[n] for n in dict.fromkeys(n for n, _ in self.chain("quick")))
+        have = ", ".join(self.label(n) for n in dict.fromkeys(n for n, _ in self.chain("quick")))
         raise LLMError(f"I can't find a model called {rest}. I can use {have}.")
 
     async def use(self, said: str) -> tuple[str, str]:
         """Switch, but only to something that really answers."""
         name, model = await self.find(said)
+        if self.used_up(name):
+            raise LLMError(f"{_cap(self.label(name))} has reached the daily limit you set. Raise it in Settings, under Usage.")
         if name:
-            model_now = model or self.cfg["models"]["quick"].get(name, "")
+            model_now = model or self.cfg["models"]["quick"].get(name) or self.cfg["providers"][name].get("model", "")
             self.resting.pop((name, model_now), None)
             await self.chat([{"role": "user", "content": "Reply with the single word: ready"}], max_tokens=300, exactly=(name, model_now))
         self.cfg.update_from({"prefer": {"provider": name, "model": model}})
@@ -214,10 +329,20 @@ class LLM:
         self.publish("ai_model", self.now(), "llm")
         return name, model
 
+    def become(self, name: str) -> None:
+        """Change character: the other one's choice of model waits until they are back."""
+        old, choice = self.cfg["persona"]["active"], dict(self.cfg["prefer"])
+        # "Use the local model" means nothing may leave this PC. A change of character must not undo that.
+        new = choice if choice["provider"] == "ollama" else self.cfg["persona"]["brains"][name] if name != old else choice
+        self.cfg.update_from({"persona": {"active": name, "brains": {old: choice}}, "prefer": dict(new)})
+        self._stood_in = False
+        self.publish("ai_model", self.now(), "llm")
+        self.publish("persona", {"active": name}, "llm")
+
     def now(self) -> dict:
         chain = self.chain("quick")
         name, model = chain[0] if chain else ("", "")
-        return {"provider": name, "label": LABELS.get(name, name), "model": model, "chosen": bool(self.cfg["prefer"]["provider"])}
+        return {"provider": name, "label": self.label(name), "model": model, "chosen": bool(self.cfg["prefer"]["provider"])}
 
     async def chat(self, messages, tools=None, task="quick", on_token=None, images=None, max_tokens=0, only=None, must_use=False,
                    exactly=None) -> Reply:
@@ -241,8 +366,17 @@ class LLM:
 
             provider = self.cfg["providers"][name]
             call = self._ollama if provider["kind"] == "ollama" else self._openai
-            reply = await call(name, provider, model, messages, tools, task, emit, alive, images,
-                               max_tokens or (1024 if task == "quick" else 4096), must_use)
+            while True:
+                try:
+                    reply = await call(name, provider, model, messages, tools, task, emit, alive, images,
+                                       max_tokens or (1024 if task == "quick" else 4096), must_use)
+                    break
+                except LLMError as e:  # an unknown service may refuse something that the others take: try without it, and remember
+                    known = self._refused.setdefault((name, model), set())
+                    wrong = next((w for w in ("stream_options", "max_tokens", "temperature", "tool_choice") if w in str(e) and w not in known), "")
+                    if not wrong or not re.search(r"HTTP 4(?:00|22)", str(e)) or not (name == "custom" or name.startswith("own_")):
+                        raise
+                    known.add(wrong)
             if not reply.content.strip() and not reply.tool_calls and max_tokens != 1:
                 raise LLMError("empty reply")
             alive()
@@ -270,7 +404,7 @@ class LLM:
                     except Overtaken:
                         continue
                     except (httpx.HTTPError, TimeoutError, LLMError, KeyError, ValueError) as e:
-                        errors.append(f"{LABELS.get(who[0], who[0])}: {redact(str(e))[:200] or type(e).__name__}")
+                        errors.append(f"{self.label(who[0])}: {redact(str(e))[:200] or type(e).__name__}")
                         if rest := 30 if isinstance(e, (httpx.TransportError, TimeoutError)) else getattr(e, "rest", 0):
                             self.resting[who] = time.monotonic() + rest
                         if winner == who:
@@ -283,26 +417,30 @@ class LLM:
             for job in running:
                 job.cancel()
             await asyncio.gather(*running, return_exceptions=True)
+        if not chain and not only and any(self.available(n) and self.used_up(n) for n in self.cfg["providers"]):
+            raise LLMError("Every service has reached the daily limit you set.")
         raise LLMError("No language model answered. " + ("; ".join(errors) if errors else
                        "None is configured: run setup to add a key or install Ollama."))
 
     def _used(self, reply: Reply, messages, task, chain) -> Reply:
         if not reply.usage:
             reply.usage = {"prompt": len(json.dumps(messages)) // 4, "completion": len(reply.content) // 4}
+        name, before = reply.provider, self.spent(reply.provider)
         self.db.insert("usage", ts=time.time(), provider=reply.provider, model=reply.model, task=task,
                        prompt_tokens=reply.usage["prompt"], completion_tokens=reply.usage["completion"])
+        self._spent[name] = after = before + reply.usage["prompt"] + reply.usage["completion"]
+        if (limit := self.cfg["providers"].get(name, {}).get("limit", 0)) and before < limit <= after:
+            self.publish("alert", {"level": "info", "title": "Daily limit reached", "message":
+                         f"{_cap(self.label(name))} has used the {limit:,} tokens you allow it per day. The others take over until midnight."}, "llm")
         self.publish("usage", {"provider": reply.provider, "model": reply.model, **reply.usage}, "llm")
         self.last = (reply.provider, reply.model)
         if (chosen := self.cfg["prefer"]["provider"]) and task != "vision" and len(chain) > 1:
             if reply.provider != chosen and not self._stood_in:  # said once, not at every answer
+                why = "has reached your daily limit" if self.used_up(chosen) else "isn't answering right now"
                 self.publish("alert", {"level": "info", "title": "Using a stand-in", "message":
-                             f"{_cap(LABELS[chosen])} isn't answering right now, so I'm using {LABELS[reply.provider]} meanwhile."}, "llm")
+                             f"{_cap(self.label(chosen))} {why}, so I'm using {self.label(reply.provider)} meanwhile."}, "llm")
             self._stood_in = reply.provider != chosen
         return reply
-
-    def usage_totals(self) -> list[dict]:
-        return self.db.query("SELECT provider, COUNT(*) calls, SUM(prompt_tokens) prompt, "
-                             "SUM(completion_tokens) completion FROM usage GROUP BY provider")
 
     async def _ollama(self, name, provider, model, messages, tools, task, emit, alive, images, max_tokens, must_use) -> Reply:
         converted = []
@@ -318,7 +456,8 @@ class LLM:
         if images:
             converted[-1]["images"] = images
         body = {"model": model, "messages": converted, "stream": True, "think": task == "plan",
-                "keep_alive": "30m", "options": {"num_ctx": 4096 if images else 12288, "temperature": 0.3, "num_predict": max_tokens}}
+                # As a stand-in it leaves soon: it holds 5 GB of memory, and that alone can make Windows take 8 GB of drive C.
+                "keep_alive": "30m" if (self.chain("quick") or [("ollama", "")])[0][0] == "ollama" else "2m", "options": {"num_ctx": 4096 if images else 12288, "temperature": 0.3, "num_predict": max_tokens}}
         if tools:
             body["tools"] = tools
         reply, think, raw = Reply(), HiddenBlocks(), ""
@@ -355,13 +494,20 @@ class LLM:
             content = [{"type": "text", "text": last["content"]}] + [
                 {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{i}"}} for i in images]
             messages = [*messages[:-1], {**last, "content": content}]
-        extra, messages = fit(name, model, task, messages)
-        body = {"model": model, "messages": messages, "stream": True, "temperature": 0.3,
+        # A second account at a service we know wants the same treatment: without it NVIDIA thought for 20 seconds about one word.
+        like = next((n for n, p in self.cfg["providers"].items() if not n.startswith("own_") and p["url"] and httpx.URL(p["url"]).host == httpx.URL(provider["url"]).host), name)
+        extra, messages = fit(like, model, task, messages)
+        body = {"model": model, "messages": messages, "stream": True,
+                "temperature": PERSONAS[self.cfg["persona"]["active"]]["warmth"] if task == "quick" else 0.3,
                 "max_tokens": max_tokens, "stream_options": {"include_usage": True}, **extra}
         if tools:
             body["tools"] = tools
             if must_use:
                 body["tool_choice"] = "required"
+        for field_ in self._refused.get((name, model), ()):
+            value = body.pop(field_, None)
+            if field_ == "max_tokens":  # its newer name
+                body["max_completion_tokens"] = value
         reply, think, calls = Reply(), HiddenBlocks(), {}
         wait, now = PATIENCE.get(task, 30), asyncio.get_running_loop().time
         # Some services send "still working" lines for minutes, so silence is timed on real data, not on the connection.
@@ -406,7 +552,7 @@ class LLM:
         if response.status_code >= 400:
             body = (await response.aread()).decode(errors="replace")[:300]
             code, wait = response.status_code, response.headers.get("retry-after", "")
-            rest = min(int(wait), 3600) if code == 429 and wait.isdigit() else 30 if code == 429 or code >= 500 else 600 if code in (401, 403, 404) else 0
+            rest = 3600 if code == 429 and "per-day" in body else min(int(wait), 3600) if code == 429 and wait.isdigit() else 30 if code == 429 or code >= 500 else 600 if code in (401, 403, 404) else 0
             raise LLMError(f"HTTP {code} {body}", max(rest, 5) if rest else 0)
 
     async def close(self):

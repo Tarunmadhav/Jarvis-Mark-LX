@@ -11,7 +11,10 @@ from collections import Counter
 import psutil
 
 from ..plain import plain
-from ..bus import Agent, Tier, action
+from ..bus import ActionError, Agent, Tier, action
+
+WARNINGS = {"memory": r"memory|ram\b|all|every", "drive": r"drive|disk|storage|space|full|all|every", "processor": r"processor|cpu|busy|all|every", "graphics": r"graphics|gpu|hot|all|every",
+            "offline": r"offline|network|connection|internet|all|every"}
 
 
 def gpu_stats() -> dict | None:
@@ -87,6 +90,8 @@ class MonitorAgent(Agent):
     def __init__(self, bus):
         super().__init__(bus)
         self._last_alert: dict[tuple, float] = {}
+        about, self.quiet_until = bus.db.get("quiet_warnings", ("", 0.0))  # what they asked not to be warned about
+        self.quiet = re.compile(about, re.I) if about else None
         self._net = (time.monotonic(), psutil.net_io_counters())
         psutil.cpu_percent()
 
@@ -139,19 +144,32 @@ class MonitorAgent(Agent):
             level = "critical" if value >= m[f"{key}_crit"] else "warning" if value >= m[f"{key}_warn"] else None
             if level and key == "disk" and level == "critical":
                 self.alert(level, title, message.format(value).split(" Clearing")[0] + " Want me to find the big files?", (title, level),
-                           "find the big files on the " + title.removeprefix("Your ").removesuffix(" is nearly full"))
+                           "find the big files on the " + title.removeprefix("Your ").removesuffix(" is nearly full"), every=12)
             elif level:
-                self.alert(level, title, message.format(value), (title, level))
+                self.alert(level, title, message.format(value), (title, level), every=1 if key == "gpu_temp" else 12)
         if not s["net"]["online"]:
             self.alert("warning", "You're offline", "I can't see a network connection.", ("net", "warning"))
 
-    def alert(self, level: str, title: str, message: str, key: tuple | None = None, offer: str = "") -> None:
+    def alert(self, level: str, title: str, message: str, key: tuple | None = None, offer: str = "", every: int = 1) -> None:
+        """`every`: how many cooldowns to keep quiet. A full drive stays full for days, and nobody wants to hear that every five minutes."""
         if key:
             now = time.monotonic()
-            if now - self._last_alert.get(key, -1e9) < self.cfg["monitor"]["cooldown"]:
+            if self.quiet and time.time() < self.quiet_until and self.quiet.search(title):
+                return
+            if now - self._last_alert.get(key, -1e9) < self.cfg["monitor"]["cooldown"] * every:
                 return
             self._last_alert[key] = now
         self.bus.publish("alert", {"level": level, "title": title, "message": message, "offer": offer}, self.name)
+
+    @action(Tier.MODIFY, "Stop warning about memory, a drive, the processor, the graphics card or the connection for a while (after: ignore that, stop telling me the drive is full). Security warnings are not included",
+            about="str:memory, C drive, processor, graphics, offline or all", hours="num?:how long, default 24")
+    def warnings_ignore(self, about, hours=24):
+        words = [w for w, said in WARNINGS.items() if re.search(said, about, re.I)]
+        if not words:
+            raise ActionError("I can stop warning about memory, a drive, the processor, the graphics card or the connection")
+        self.quiet, self.quiet_until = re.compile("|".join(words), re.I), time.time() + max(0.5, min(hours, 168)) * 3600
+        self.bus.db.put("quiet_warnings", (self.quiet.pattern, self.quiet_until))
+        return f"Okay, I won't bring that up again for {hours:g} hours."
 
     @action(Tier.READ, "Measure the PC right now: CPU load, RAM (computer memory) use, disk space, GPU, temperature, battery, network")
     def system_status(self):

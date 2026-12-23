@@ -617,6 +617,60 @@ def test_ai_services_are_set_up_from_the_screen(make):
     run(go())
 
 
+def test_own_services_limits_and_usage_from_the_screen(make, monkeypatch):
+    from jarvis.server import Server
+    store = {}  # in place of Windows Credential Manager
+
+    async def go():
+        monkeypatch.setattr("keyring.get_password", lambda service, name: store.get(name))
+        monkeypatch.setattr("keyring.set_password", lambda service, name, value: store.update({name: value}))
+        monkeypatch.setattr("keyring.delete_password", lambda service, name: store.pop(name))
+        await steps()
+
+    async def steps():
+        async with make() as h:
+            server, wire = Server(h.app), Wire()
+
+            async def send(ws, kind, data):
+                wire.sent.append({"type": kind, "data": data})
+            server.send, llm = send, h.app.llm
+            llm.http = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"data": [{"id": "m1"}]}) if r.url.path.endswith("/models")
+                                         else httpx.Response(200, text='data: {"choices": [{"delta": {"content": "ready"}}], "usage": {"prompt_tokens": 40, "completion_tokens": 2}}\n\ndata: [DONE]')))
+
+            async def tell(kind, **data):
+                wire.sent.clear()
+                await server.handle(wire, {"type": kind, "data": data})
+                for _ in range(200):
+                    if wire.sent and wire.sent[-1]["type"] == "settings":
+                        return
+                    await asyncio.sleep(0.01)
+            await tell("add_service", name="My  Brain", url="http://evil.com/v1", key="k1", model="m1")
+            assert "https" in wire.last("key_result")["detail"] and not store  # a key never travels in the open
+            await tell("add_service", name="My  Brain", url="https://api.brain.test/v1", key="very-secret-key", model="")
+            assert wire.last("key_result")["models"] == ["m1"] and not wire.last("key_result")["ok"]
+            await tell("add_service", name="My  Brain", url="https://api.brain.test/v1", key="very-secret-key", model="m1")
+            mine = next(s for s in wire.last("settings")["ai"]["services"] if s["own"])
+            assert wire.last("key_result")["ok"] and mine["label"] == "My Brain" and mine["ready"] and mine["model"] == "m1" and mine["saved"]
+            log = json.dumps(wire.sent) + json.dumps(h.app.bus.db.query("SELECT * FROM audit")) + json.dumps(h.app.bus.db.query("SELECT * FROM messages"))
+            assert "very-secret-key" not in log and "My Brain" in log
+            from jarvis.config import redact
+            assert "very-secret-key" not in redact("the key is very-secret-key")
+            await h.app.orchestrator.handle("switch to my brain")
+            assert h.app.cfg["prefer"]["provider"] == "own_my_brain" and "My Brain" in h.seen("reply")[-1]["text"]
+            await tell("set_limit", id=mine["id"], tokens="100000")
+            await tell("set_limit", id="nonsense", tokens=5)
+            await h.app.orchestrator.handle("how many tokens did I use today?")
+            said = h.seen("reply")[-1]["text"]
+            assert "84 tokens in 2 requests" in said and "My Brain may use 100,000 a day, and has about 100,000 left" in said, said
+            await h.app.orchestrator.handle("add my own api")
+            assert h.seen("settings_show")[-1]["page"] == "AI models"
+            await tell("remove_service", id="groq")  # the built-in ones stay
+            await tell("remove_service", id=mine["id"])
+            assert not store and "groq" in h.app.cfg["providers"] and mine["id"] not in h.app.cfg["providers"] and h.app.cfg["prefer"]["provider"] == ""
+            assert next(r for r in llm.usage_totals())["label"] == "my brain"  # what it used is still known
+    run(go())
+
+
 def test_stop_asking_works_for_everyday_things_only(make):
     from jarvis.server import Server
 

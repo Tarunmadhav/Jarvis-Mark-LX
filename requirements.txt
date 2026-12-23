@@ -14,12 +14,16 @@ comtypes>=1.4
 nvidia-ml-py>=12.560
 ddgs>=9
 pypdf>=5
+python-docx>=1.2
+python-pptx>=1.0
+openpyxl>=3.1
 sqlite-vec>=0.1.6
-sentence-transformers>=3
+tokenizers>=0.20
 faster-whisper>=1.1
 openwakeword>=0.6
 onnxruntime==1.23.2
 kokoro-onnx>=0.6
+kaldi-native-fbank>=1.24
 pywebrtc-audio>=0.2
 uiautomation>=2.0.29
 opencv-python-headless>=5

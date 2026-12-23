@@ -11,6 +11,7 @@ from .config import DATA, ROOT, Config, trusted
 
 KOKORO = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/"
 ZOO = "https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/"
+MINILM = "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/"
 FILES = {  # name: (address, sha256)
     "voices/kokoro-v1.0.onnx": (KOKORO + "kokoro-v1.0.onnx", "7d5df8ecf7d4b1878015a32686053fd0eebe2bc377234608764cc0ef3636a6c5"),
     "models/face_detection_yunet_2023mar.onnx": (ZOO + "face_detection_yunet/face_detection_yunet_2023mar.onnx",
@@ -19,6 +20,10 @@ FILES = {  # name: (address, sha256)
                                                    "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79"),
     "models/hand_landmarker.task": ("https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
                                     "fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1"),
+    "models/campplus_voxceleb.onnx": ("https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx",
+                                       "98daf9bcf1c8abf3db374fec4c27a5eda7c58705bb3f180d057b085a72a88bb5"),
+    "models/minilm.onnx": (MINILM + "onnx/model.onnx", "6fd5d72fe4589f189f8ebc006442dbb529bb7ce38f8082112682524616046452"),
+    "models/minilm.json": (MINILM + "tokenizer.json", "be50c3628f2bf5bb5e3a7f17b1f74611b2561a3a27eeab05e5aa30f411572037"),
     "voices/voices-v1.0.bin": (KOKORO + "voices-v1.0.bin", "bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d"),
 }
 
@@ -166,15 +171,10 @@ def download_all(cfg, log=print) -> list[str]:
 
     from .agents.lab import install_sandbox
 
-    def embed():
-        from sentence_transformers import SentenceTransformer
-        SentenceTransformer(cfg["memory"]["embed_model"], device="cpu")
-
     step("wake word and voice activity models", wake)
     step("voice Kokoro", download_kokoro)
     step("backup voice", lambda: download_voice("en_GB-alan-medium"))
     step(f"speech recognition {cfg['voice']['stt_model']}", whisper)
-    step("memory embedding model", embed)
     step("sandbox for running code", install_sandbox)
     for name in FILES:
         if not name.startswith("voices/"):

@@ -94,6 +94,26 @@ def find_projects(roots: list[str], seconds: float = 8) -> list[str]:
     return found
 
 
+class MiniLM:
+    """all-MiniLM-L6-v2: a text becomes 384 numbers, and texts that mean the same get close ones. Without PyTorch, which took 20 seconds longer to load."""
+
+    def __init__(self):
+        import onnxruntime as ort
+        from tokenizers import Tokenizer
+        from ..models import fetch
+        self.words = Tokenizer.from_file(str(fetch("models/minilm.json")))
+        self.words.enable_truncation(256)
+        self.words.no_padding()
+        options = ort.SessionOptions()
+        options.intra_op_num_threads, options.enable_cpu_mem_arena = 4, False
+        self.net = ort.InferenceSession(str(fetch("models/minilm.onnx")), options, providers=["CPUExecutionProvider"])
+
+    def __call__(self, text: str) -> np.ndarray:
+        ids = np.array([self.words.encode(text).ids])
+        v = self.net.run(None, {"input_ids": ids, "attention_mask": np.ones_like(ids), "token_type_ids": np.zeros_like(ids)})[0][0].mean(0)
+        return v / np.linalg.norm(v)
+
+
 class MemoryAgent(Agent):
     name = "memory"
 
@@ -132,13 +152,7 @@ class MemoryAgent(Agent):
     def load(self):
         with IMPORT_LOCK:
             if self._embedder is None:
-                from sentence_transformers import SentenceTransformer
-                name = self.cfg["memory"]["embed_model"]
-                try:  # cached copy first so this works offline
-                    model = SentenceTransformer(name, device="cpu", local_files_only=True)
-                except Exception:
-                    model = SentenceTransformer(name, device="cpu")
-                self._embedder = lambda t: model.encode(t, normalize_embeddings=True, show_progress_bar=False)
+                self._embedder = MiniLM()
 
     def embed(self, text: str) -> bytes:
         if self._embedder is None:

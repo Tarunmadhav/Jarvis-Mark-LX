@@ -5,6 +5,7 @@ import functools
 import json
 import os
 import re
+import shutil
 import threading
 from pathlib import Path
 
@@ -24,7 +25,8 @@ SECRET_NAMES = [
     "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_REFRESH_TOKEN", "TELEGRAM_BOT_TOKEN", "HOME_ASSISTANT_TOKEN",
 ]
 
-VERSION = 3
+VERSION = 5
+EMPTY_CHOICE = {"provider": "", "model": ""}  # the model each character was last told to use
 DEFAULTS = {
     "version": VERSION,
     "setup_done": False,
@@ -56,9 +58,9 @@ DEFAULTS = {
         },
         "plan": {
             "ollama": "nemotron-3-nano:4b",
-            "nim": "nvidia/nemotron-3-ultra-550b-a55b",
+            "nim": "nvidia/nemotron-3.5-super-vl-120b-a12b",  # 1 to 3 seconds and every step right; the 550b one needed 18 and more on 2026-12-23
             "groq": "openai/gpt-oss-120b",
-            "openrouter": "nvidia/nemotron-3-ultra-550b-a55b:free",
+            "openrouter": "nvidia/nemotron-3.5-super-vl:free",
             "gemini": "gemini-helium",
             "sambanova": "gpt-oss-120b",
             "cohere": "command-a-plus-05-2026",
@@ -75,9 +77,15 @@ DEFAULTS = {
     },
     # The fastest capable model first; the local one is the offline fallback, and enough on its own.
     "routes": {
-        "quick": ["nim", "gemini", "groq", "freellmapi", "custom", "openrouter", "sambanova", "cohere", "ollama"],
-        "plan": ["nim", "gemini", "groq", "freellmapi", "custom", "openrouter", "sambanova", "cohere", "ollama"],
+        "quick": ["nim", "gemini", "cohere", "custom", "freellmapi", "sambanova", "groq", "openrouter", "ollama"],
+        "plan": ["nim", "gemini", "cohere", "custom", "freellmapi", "sambanova", "groq", "openrouter", "ollama"],
         "vision": ["ollama", "nim", "gemini", "openrouter"],
+    },
+    # Friday thinks with other ones: the quick services first, Jarvis's only when all of these are out.
+    # "groq: a model" is a second model there, with a free limit of its own.
+    "friday_routes": {
+        "quick": ["groq", "groq: qwen/qwen3.8-27b", "sambanova", "freellmapi", "custom", "cohere", "gemini", "nim", "openrouter", "ollama"],
+        "plan": ["groq", "groq: qwen/qwen3.8-27b", "sambanova", "freellmapi", "custom", "cohere", "gemini", "nim", "openrouter", "ollama"],
     },
     "voice": {
         "enabled": True,
@@ -85,6 +93,7 @@ DEFAULTS = {
         "wake_engine": "openwakeword",  # or "porcupine"
         "wake_threshold": 0.5,
         "stt_model": "small.en",
+        "language": "en",  # or "hi" or "te": understood and spoken next to English
         "stt_device": "auto",
         "engine": "auto",  # auto, qwen, kokoro, maya or piper
         "latency_target_ms": 600,  # auto drops to the next engine when first audio is slower than this
@@ -98,7 +107,7 @@ DEFAULTS = {
         "input_device": "",
         "output_device": "",
     },
-    "hotkeys": {"kill": "ctrl+alt+shift+k"},
+    "hotkeys": {"kill": "ctrl+alt+shift+k", "selection": "ctrl+alt+h"},
     "permissions": {
         # Everyday changes run without asking. Name one here to be asked first. DESTRUCTIVE always asks.
         "ask_first": [],
@@ -110,9 +119,9 @@ DEFAULTS = {
         "cpu_warn": 85, "cpu_crit": 96, "ram_warn": 88, "ram_crit": 96,
         "disk_warn": 90, "disk_crit": 97, "gpu_temp_warn": 82, "gpu_temp_crit": 90,
     },
-    "memory": {"embed_model": "sentence-transformers/all-MiniLM-L6-v2", "consolidate_minutes": 60},
+    "memory": {"consolidate_minutes": 60},
     "vision": {"cloud": False},
-    "persona": {"active": "jarvis", "address": "Sir"},
+    "persona": {"active": "jarvis", "address": "Sir", "brains": {"jarvis": EMPTY_CHOICE, "friday": EMPTY_CHOICE}},
     "camera": {"index": 0, "cloud": False},
     "sentinel": {"enabled": True, "interval": 5},
     "brief": {"feeds": ["https://feeds.bbci.co.uk/news/world/rss.xml"], "daily_at": ""},
@@ -134,11 +143,30 @@ def full_speed(process: int = -1) -> bool:
     return bool(ctypes.windll.kernel32.SetProcessInformation(ctypes.c_void_p(process), 4, state, 12))
 
 
+def free_memory() -> float:
+    """What Windows can still promise, page file included, in GB. Running this out crashes other programs, not just this one."""
+    status = (ctypes.c_uint64 * 8)(64)
+    ctypes.windll.kernel32.GlobalMemoryStatusEx(status)
+    return status[4] / 2**30
+
+
+def cramped(need: float = 3.8) -> bool:
+    """No room for the good voice next to hearing (3.8 GB in all, 2.1 with the light one), or for something else that needs so many GB. Windows would enlarge its page file, by 8 GB at once on this PC,
+    and drive C hasn't got that. It does so a little before the last of it is used, so 1.7 GB stay free."""
+    return free_memory() < need + 1.7 and shutil.disk_usage(os.environ.get("SystemDrive", "C:") + "\\").free < 14 * 2**30
+
+
 @functools.cache
 def trusted():
     """The certificates that web requests are checked against. Loading them can take seconds, so it happens once."""
     import httpx
     return httpx.create_ssl_context()
+
+
+for _p in DEFAULTS["providers"].values():
+    _p["limit"] = 0  # tokens a day after which the others take over; 0 for no limit
+OWN_SERVICE = {"kind": "openai", "url": "", "key": "", "enabled": True, "limit": 0, "name": "", "model": ""}  # one the user added; its id starts with own_
+_own_keys: set[str] = set()  # what their keys are saved under
 
 
 def _merge(base: dict, patch: dict) -> dict:
@@ -150,6 +178,8 @@ def _merge(base: dict, patch: dict) -> dict:
         cur = out[key]
         if key == "scenes" and isinstance(value, dict):  # named by the user, so unknown names are kept
             out[key] = {**cur, **{str(n): _merge(EMPTY_SCENE, v) for n, v in value.items() if isinstance(v, dict)}}
+        elif key == "providers" and isinstance(value, dict):  # and so are their own AI services
+            out[key] = {**_merge(cur, value), **{n: _merge(cur.get(n, OWN_SERVICE), v) for n, v in value.items() if str(n).startswith("own_") and isinstance(v, dict)}}
         elif isinstance(cur, dict):
             if isinstance(value, dict):
                 out[key] = _merge(cur, value)
@@ -177,8 +207,17 @@ class Config(dict):
         if stored.get("version", 1) < 3:  # more AI services: an order nobody changed is replaced by the new one
             old = {"quick": ["nim", "groq", "openrouter", "ollama"], "plan": ["nim", "groq", "openrouter", "ollama"], "vision": ["ollama", "nim", "openrouter"]}
             stored["routes"] = {k: v for k, v in stored.get("routes", {}).items() if v != old.get(k)}
-            stored["version"] = VERSION
+        if stored.get("version", 1) < 4:  # the two characters no longer share one order
+            old = [["nim", "groq", "openrouter", "ollama"], ["nim", "gemini", "groq", "freellmapi", "custom", "openrouter", "sambanova", "cohere", "ollama"]]
+            stored["routes"] = {k: v for k, v in stored.get("routes", {}).items() if v not in old}
+        if stored.get("version", 1) < 5:
+            plan = stored.get("models", {}).get("plan", {})
+            for name in ("nim", "openrouter"):
+                if "nemotron-3-ultra-550b" in str(plan.get(name)):  # it became very slow
+                    del plan[name]
+        stored["version"] = VERSION
         super().__init__(_merge(DEFAULTS, stored))
+        _own_keys.update(p["key"] for n, p in self["providers"].items() if n.startswith("own_") and p["key"])
 
     def update_from(self, patch: dict) -> None:
         self.update(_merge(dict(self), patch))
@@ -214,7 +253,9 @@ def get_secret(name: str) -> str:
 
 
 def set_secret(name: str, value: str) -> None:
-    if name not in SECRET_NAMES:
+    if name.startswith("OWN_KEY_"):
+        _own_keys.add(name)
+    elif name not in SECRET_NAMES:
         raise ValueError(f"unknown secret {name}")
     import keyring
     if value:
@@ -239,7 +280,7 @@ _PATTERNS = re.compile(
 def hide_own_keys(text: str) -> str:
     """JARVIS may read private files for the user, but its own keys never go to a model."""
     if not _known:
-        _known.extend(v for v in (get_secret(n) for n in SECRET_NAMES) if len(v) >= 8)
+        _known.extend(v for v in (get_secret(n) for n in [*SECRET_NAMES, *_own_keys]) if len(v) >= 8)
         _known.append("\0")  # marks the cache as filled
     for value in _known:
         if value != "\0":

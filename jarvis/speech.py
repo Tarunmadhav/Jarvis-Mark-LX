@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 
 from .config import IMPORT_LOCK, ROOT, get_secret
+from .plain import LANGUAGES
 
 RATE, FRAME = 16000, 1280  # 80 ms, the frame openWakeWord expects
 WAKE_FRAMES = 10
@@ -60,6 +61,9 @@ class SpeechDetector:
         return best
 
 
+ABROAD = {"cuda": "large-v3-turbo", "cpu": "small"}  # the models that know more than English
+
+
 class Ears:
     """Echo removal, wake word score, voice activity and transcription for 16 kHz int16 frames."""
 
@@ -93,13 +97,13 @@ class Ears:
 
     def _load_stt(self):
         from faster_whisper import WhisperModel
-        want = self.cfg["stt_device"]
+        want = self.cfg["stt_device"]  # also when memory is short: on the processor it takes 2.5 GB instead of 1.7, and 3 s a sentence instead of 0.3
         tries = [("cuda", "int8_float16"), ("cpu", "int8")]
         for device, compute in [t for t in tries if want in ("auto", t[0])] or tries[1:]:
             try:
                 for local in (True, False):  # cached copy first so this works offline
                     try:
-                        model = WhisperModel(self.cfg["stt_model"], device=device, compute_type=compute,
+                        model = WhisperModel(self.cfg["stt_model"] if self.cfg["language"] == "en" else ABROAD[device], device=device, compute_type=compute,
                                              local_files_only=local)
                         break
                     except Exception:
@@ -112,15 +116,35 @@ class Ears:
                 self.report(f"Speech recognition on {device} failed: {e}")
         raise RuntimeError("speech recognition could not start")
 
+    def relearn(self):
+        """Another language: another model. The old one listens until the new one is there."""
+        with IMPORT_LOCK:
+            self._load_stt()
+
+    def write_down(self, path):
+        """The words of a recording: (parts, info). Works with the microphone off too."""
+        if not self._stt:
+            with IMPORT_LOCK:
+                add_cuda_dlls()
+                self._load_stt()
+        return self._stt.transcribe(path if hasattr(path, "read") else str(path), vad_filter=True, beam_size=1, condition_on_previous_text=False)
+
     def clean(self, frame: np.ndarray, far: np.ndarray) -> np.ndarray:
         """Take what the speakers are playing (far) out of what the microphone heard."""
         return np.asarray(self._aec.process(frame, far)).astype(np.int16)
 
     def transcribe(self, audio: np.ndarray) -> str:
         """`confidence` holds the average certainty of the last result, 0 to 1."""
-        segments, _ = self._stt.transcribe(audio.astype(np.float32) / 32768, language="en", beam_size=1,
-                                           vad_filter=True, initial_prompt="Jarvis, open Notepad.",
-                                           condition_on_previous_text=False, without_timestamps=True)
+        sound, own = audio.astype(np.float32) / 32768, self.cfg["language"]
+
+        def hear(language):
+            return self._stt.transcribe(sound, language=language, beam_size=1, vad_filter=True, initial_prompt=LANGUAGES[language or own].get("prompt", "Jarvis, open Notepad."),
+                                        condition_on_previous_text=False, without_timestamps=True,
+                                        temperature=[0.0, 0.4] if own == "en" else 0.0)  # more tries took up to 3 s more and were no better, in quiet and in noise
+        segments, info = hear("en" if own == "en" or not self._stt.model.is_multilingual else None)
+        if info.language not in ("en", own):  # it took Hindi for Urdu, or guessed something further away
+            chance = dict(info.all_language_probs or [])
+            segments, info = hear("en" if chance.get("en", 0) > 0.5 else own)
         kept = [s for s in segments if s.no_speech_prob < 0.7]
         self.confidence = float(np.exp(np.mean([s.avg_logprob for s in kept]))) if kept else 0.0
         return " ".join(s.text.strip() for s in kept).strip()

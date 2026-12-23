@@ -37,7 +37,7 @@ def _request(cfg, name: str, value: str) -> httpx.Response:
     if name == "OPENROUTER_API_KEY":
         return httpx.get("https://openrouter.ai/api/v1/key", headers=bearer, timeout=20, verify=trusted())
     if provider := next((n for n, p in cfg["providers"].items() if p["key"] == name), ""):
-        url, model = cfg["providers"][provider]["url"], cfg["models"]["quick"][provider]
+        url, model = cfg["providers"][provider]["url"], cfg["models"]["quick"].get(provider) or cfg["providers"][provider].get("model", "")
         if not url or not model:
             raise ValueError("fill in the address and the model name first, and save them")
         messages = [{"role": "user", "content": "hi"}]
@@ -89,7 +89,7 @@ def test(cfg, name: str, value: str) -> tuple[bool, str]:
 
 
 def test_and_save(cfg, name: str, value: str) -> tuple[bool, str]:
-    if name not in [*(s[0] for s in SERVICES), "CUSTOM_API_KEY"]:
+    if name not in [*(s[0] for s in SERVICES), "CUSTOM_API_KEY", *(p["key"] for n, p in cfg["providers"].items() if n.startswith("own_") and p["key"])]:
         return False, "unknown key"
     if not value:
         set_secret(name, "")

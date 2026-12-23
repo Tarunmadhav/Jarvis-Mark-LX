@@ -162,6 +162,8 @@ def test_system_reads(make):
             h.approve = True
             await h.run("clipboard_write", text="jarvis test ✓")
             assert await h.run("clipboard_read") == "jarvis test ✓"
+            h.app.system._clipboard("10000")
+            assert h.app.system._clipboard() == "10000"  # a number is text too
             h.app.system._clipboard(previous)
             with pytest.raises(Denied):
                 h.approve = False

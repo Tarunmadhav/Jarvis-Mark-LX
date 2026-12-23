@@ -11,6 +11,11 @@ from ..config import DATA
 
 
 async def ocr(image) -> str:
+    return "\n".join(text for text, _ in await ocr_lines(image))
+
+
+async def ocr_lines(image) -> list[tuple[str, tuple[float, float]]]:
+    """The lines of text in a picture and where the middle of each is. Done by Windows, on this PC."""
     from winrt.windows.graphics.imaging import BitmapPixelFormat, SoftwareBitmap
     from winrt.windows.media.ocr import OcrEngine
     from winrt.windows.storage.streams import DataWriter
@@ -19,13 +24,19 @@ async def ocr(image) -> str:
     if engine is None:
         raise ActionError("no Windows OCR language is installed (Settings > Time & language > Language)")
     limit = OcrEngine.max_image_dimension
+    width = image.width
     if max(image.size) > limit:
         image.thumbnail((limit, limit))
     writer = DataWriter()
     writer.write_bytes(image.convert("RGBA").tobytes("raw", "BGRA"))
     bitmap = SoftwareBitmap.create_copy_from_buffer(writer.detach_buffer(), BitmapPixelFormat.BGRA8, *image.size)
     result = await engine.recognize_async(bitmap)
-    return "\n".join(line.text for line in result.lines)
+    lines, scale = [], width / image.width
+    for line in result.lines:
+        boxes = [w.bounding_rect for w in line.words]
+        left, right = min(b.x for b in boxes), max(b.x + b.width for b in boxes)
+        lines.append((line.text, ((left + right) / 2 * scale, (boxes[0].y + boxes[0].height / 2) * scale)))
+    return lines
 
 
 class VisionAgent(Agent):

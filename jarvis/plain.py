@@ -1,6 +1,22 @@
 """Words for people: paths, speech and errors in everyday English."""
 import re
 
+# The languages next to English. "ready" is said once, when it is switched on.
+LANGUAGES = {
+    "en": {"name": "English"},
+    "hi": {"name": "Hindi", "script": r"\u0900-\u0963\u0966-\u097F", "prompt": "जार्विस, क्रोम खोलो।",
+           "ready": {"jarvis": "ठीक है, अब मैं हिंदी भी समझता और बोलता हूँ।", "friday": "ठीक है, अब मैं हिंदी भी समझती और बोलती हूँ।"}},
+    "te": {"name": "Telugu", "script": r"\u0C00-\u0C7F", "prompt": "జార్విస్, క్రోమ్ తెరువు.",
+           "ready": dict.fromkeys(("jarvis", "friday"), "సరే, ఇప్పుడు నేను తెలుగులో కూడా మాట్లాడతాను.")},
+}
+NAME_TOO = "(?:ज[ाॉ]?र्?वि|फ्रा[इई]डे|జా?ర్?వి|ఫ్రైడే)\\S*"  # Jarvis and Friday, the way speech recognition writes them there
+
+
+def language_of(text: str) -> str:
+    """By its letters. Hindi with a few English words in it is still Hindi."""
+    return next((code for code, l in LANGUAGES.items() if "script" in l and re.search(f"[{l['script']}]", text)), "en")
+
+
 _SEP = r"[\\/]"
 _NAME = r'[^\\/:*?"<>|\r\n]'
 _PATH = re.compile(
@@ -69,6 +85,7 @@ _KNOWN = [  # (what the raw error looks like, what to tell the person)
     (r"Timeout|timed out|ran longer than", "it took too long, so I stopped waiting. Please try again."),
     (r"ConnectError|ConnectionError|getaddrinfo|Max retries",
      "I couldn't connect. Please check your internet connection."),
+    (r"limit you set", "every AI service has reached the daily token limit you set. Raise one in Settings, under Usage, or wait until midnight."),
     (r"(?i:no language model)",
      "I couldn't reach any of my AI models. Check your internet, or make sure Ollama is running."),
     (r"\b429\b", "that service says I'm asking too often. Give it a minute and try again."),
@@ -87,3 +104,17 @@ def explain(error) -> str:
         message = plain(message).strip()
         return message[:1].upper() + message[1:300] + ("" if message.endswith((".", "?", "!")) else ".")
     return "Something went wrong on my side. Please try again."
+
+
+def why_failed(result: str, decision: str = "") -> str:
+    """An entry in the audit log as a reason that a person understands."""
+    if decision == "denied":
+        return "the kill switch was on" if "kill switch" in result else "you hadn't said yes to it"
+    kind, _, message = result.removeprefix("failed: ").partition("(")
+    if kind == "CancelledError":
+        return "it was stopped half way"
+    message = re.sub(r"\s*\((?:Don't|Tell|Only)\b.*", "", message.rstrip(")").strip("'\"").replace("\\'", "'"), flags=re.S)  # the last part was meant for the AI
+    if kind in ("ActionError", "ValueError", "LLMError") and message:
+        return message
+    told = explain(f"{kind}: {message}")
+    return f"a fault in my own program ({kind})" if told.startswith("Something went wrong") else told

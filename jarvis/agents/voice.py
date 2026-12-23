@@ -8,22 +8,26 @@ from collections import deque
 
 import numpy as np
 
-from ..bus import Agent, Tier, action
-from ..guard import PROGRAM, is_answer
+from ..bus import ActionError, Agent, Context, Denied, Tier, action
+from ..guard import APPROVE, PROGRAM, is_answer, plain_answer
 from ..hotkeys import is_down, parse
-from ..persona import BACKCHANNELS, humanize, robotic, spoken_part, DETAIL
+from ..owner import Voiceprint
+from ..persona import BACKCHANNELS, PERSONAS, humanize, robotic, spoken_part, DETAIL
+from ..plain import LANGUAGES, NAME_TOO, explain
 from ..speech import FRAME, RATE, Ears, Speaker
 from ..tts import Mouth
 from .orchestrator import DO, STOP, clean, fast_intent
 
-SENTENCE = re.compile(r"(.+?[.!?][\"')\]]*)(?:\s+|$)", re.S)
+SENTENCE = re.compile(r"(.+?[.!?।][\"')\]]*)(?:\s+|$)", re.S)
 SILENT = 5  # seconds without a single frame; a quiet room still sends frames
 RAMBLE = 25  # words; nobody here ever asked for something in more without saying the name, but films talk like that
 DRAFT, EARLY, LATE, NO_SPEECH, MAX_FRAMES = 3, 5, 14, 75, 250  # frames of 80 ms: 0.24 s, 0.4 s, 1.1 s, 6 s, 20 s
 # What speech recognition writes down when someone says the name with an accent, from a distance, or quickly.
-NAMEISH = re.compile(r"\b(?:jarvis|friday|[jdgctz]h?[aeou]+r?[vwb][ieau]+[sczx]{1,2}e?|travis|javis|jarvi|service)\b", re.I)
+NAMEISH = re.compile(r"\b(?:jarvis|friday|[jdgctz]h?[aeou]+r?[vwb][ieau]+[sczx]{1,2}e?|travis|javis|jarvi|service)\b|" + NAME_TOO, re.I)
 UNFINISHED = re.compile(r"\b(?:and|or|but|so|because|then|to|the|a|an|of|with|for|in|on|at|from|by|my|your|is|are|if|when|that|which|"
                         r"um|uh|er|like|also|about|called)\W*$", re.I)
+END_NOTES = re.compile(r"\W*(?:please )?(?:stop|end|finish) (?:taking |making )?(?:the |my |meeting )?notes?\b.{0,20}", re.I | re.S)
+END_TYPING = re.compile(r"^\W*(?:(?:hey )?(?:jarvis|friday)\W+)?(?:stop|end|finish)(?: the)? (?:dictation|dictating|typing|writing)\b", re.I)
 
 
 ALWAYS = float("inf")
@@ -67,6 +71,12 @@ class VoiceAgent(Agent):
         self.doubt = 0.0  # we asked "was that for me?" and until then only a yes or no counts as invited
         self.why = ""
         self.score = 0.0
+        self.print, self.guest = Voiceprint(), False  # was the last thing said by someone else?
+        saved = bus.db.get("voiceprint")
+        self.owner = np.array(saved, np.float32) if saved else None
+        self.learning: list | None = None  # frames of the voice being learnt
+        self.dictating = 0.0  # when something was last typed for them; 0 is off
+        self.notes: dict = {}  # the meeting being written down: title, path and number of lines
         self.residue: deque = deque(maxlen=40)  # what is left of our own voice after echo removal
         self._spoken: dict[str, str] = {}  # turn -> streamed text not yet spoken
         self._count: dict[str, int] = {}  # turn -> sentences spoken so far
@@ -99,6 +109,8 @@ class VoiceAgent(Agent):
         """Load models and open the devices. Blocking; run in a thread. Text mode works without it."""
         self.ears.load()
         self.mouth.load()
+        if self.owner is not None:
+            self.print.load()
         for wait in (3, 10, 20, 0):  # just after Windows starts, the sound devices may not be there yet
             try:
                 self._open_sound()
@@ -156,6 +168,8 @@ class VoiceAgent(Agent):
 
     def _halt(self):
         """Kill switch: nothing is heard or said until re-armed. Called from the hotkey thread."""
+        self.dictating = 0.0
+        self.take_notes()
         self.silence()
         self._close_mic()
 
@@ -213,6 +227,12 @@ class VoiceAgent(Agent):
         voiced = self.ears.speech(frame)
         rms = float(np.sqrt(np.mean(frame.astype(np.float32) ** 2)))
         now = time.monotonic()
+        if self.learning is not None:
+            if voiced > 0.5 and not self.speaking.is_set():
+                self.learning.append(frame)
+            return
+        if self.dictating and now - self.dictating > 180:
+            self._stop_typing()
         if phrase in ("jarvis", "hey jarvis") and score >= self.cfg["voice"]["wake_threshold"] and now - self._last_wake > 1.2:
             self._last_wake = now
             if (self.state != "listening" or self.why == "over") and self._really_named(score):
@@ -223,7 +243,7 @@ class VoiceAgent(Agent):
             self._capture(frame, voiced, rms)
         elif self.speaking.is_set():
             self._overtalk(voiced, rms)
-        elif self.confirming or now < self.follow_until:
+        elif self.confirming or self.dictating or now < self.follow_until:
             self._overtalk(voiced, rms)
         else:
             self._spot(frame, voiced, phrase)
@@ -264,12 +284,13 @@ class VoiceAgent(Agent):
             self.quiet += 1
         if self.buffer and (self.quiet >= 8 or len(self.buffer) >= MAX_FRAMES):
             audio = np.concatenate(self.buffer)
+            self.guest = self._stranger(audio)
             self._reset_buffers()
             if len(audio) < RATE * 0.5:
                 return
             text = self.ears.transcribe(audio)
             names = {phrase, self.cfg["persona"]["active"]} - {""}
-            m = re.match(rf"\W*(?:hey |ok |okay )?(?:{'|'.join(map(re.escape, names))})\b\W*(.*)", text, re.I | re.S)
+            m = re.match(rf"\W*(?:hey |ok |okay )?(?:(?:{'|'.join(map(re.escape, names))})\b|{NAME_TOO})\W*(.*)", text, re.I | re.S)
             if m and self.ears.confidence > 0.35:
                 self.why, self.score = "wake word", 1.0
                 self._emit("wake", {"how": "phrase"})
@@ -278,6 +299,10 @@ class VoiceAgent(Agent):
                     self._finish(text)
                 else:
                     self.listen("wake word")
+            elif self.notes and END_NOTES.fullmatch(text):
+                asyncio.run_coroutine_threadsafe(self.on_command("stop taking notes", "voice"), self.bus.loop)
+            else:
+                self._note(text)
 
     def listen(self, why: str = "push to talk") -> None:
         """Stop talking and take a command. Safe from any thread."""
@@ -314,6 +339,7 @@ class VoiceAgent(Agent):
         done = self.heard and self.draft is not None and self.frames.empty() and self.quiet >= (EARLY if finished(self.draft) else LATE)
         if done or len(self.buffer) >= MAX_FRAMES:
             text = self.draft if self.draft is not None else self.ears.transcribe(np.concatenate(self.buffer))
+            self.guest = self._stranger(np.concatenate(self.buffer))
             self._reset_buffers()
             self._finish(text)
         elif not self.heard and self.waited >= NO_SPEECH:
@@ -329,6 +355,14 @@ class VoiceAgent(Agent):
         command, why = clean(text), self.why
         if self.bus.guard.halted:
             return
+        if self.dictating and not self.confirming:
+            self._set("idle")
+            if END_TYPING.search(text) or STOP.fullmatch(command):
+                self._stop_typing()
+            elif re.search(r"\w", text) and not self.guest:
+                self.dictating = time.monotonic()
+                asyncio.run_coroutine_threadsafe(self._type(text.strip()), self.bus.loop)
+            return
         if STOP.fullmatch(command):
             self.silence()
             self._set("idle")
@@ -336,6 +370,10 @@ class VoiceAgent(Agent):
             asyncio.run_coroutine_threadsafe(self.on_command(command, "voice"), self.bus.loop)
             return
         named = NAMEISH.search(text) or self.score >= 0.97 and why == "wake word"
+        if self.notes and not (named or why == "push to talk" or self.confirming or self.invited and is_answer(command)):
+            self._note(text)
+            self._resume()
+            return
         called = "jarvis" in command.lower() or NAMEISH.search(text[:40]) or why == "push to talk" or why == "wake word" and self.score >= 0.97
         if len(command.split()) > RAMBLE and not called and not DO.match(command):  # a film, or people talking: not even the AI hears it
             self._emit("overheard", {"words": len(command.split())})
@@ -343,6 +381,11 @@ class VoiceAgent(Agent):
             self._resume()
             return
         loose = self.confirming and not (named or why == "push to talk" or fast_intent(text))  # our own voice may have covered the name
+        if self.guest and self.answering and self.answering == self.confirming and plain_answer(command) in APPROVE:
+            self._resume()
+            self.bus.loop.call_soon_threadsafe(self.bus.guard.more_time)
+            self.say("I'm not sure that was you. Say it once more in a longer sentence, like: yes, please go ahead and do it. Or press Yes on the screen.")
+            return
         if self.confirming and command:
             if self.answering == self.confirming and self.bus.guard.answer_text(command, self.confirming):
                 self.silence(mute=False)  # what they just approved may still report back
@@ -368,9 +411,9 @@ class VoiceAgent(Agent):
         self.silence()
         self._set("thinking")
         sure = over and DO.match(command) or not loose and (named or why in ("push to talk", "wake word") or answer or fast_intent(text))
-        asyncio.run_coroutine_threadsafe(self._take(text, command, bool(sure)), self.bus.loop)
+        asyncio.run_coroutine_threadsafe(self._take(text, command, bool(sure), self.guest), self.bus.loop)
 
-    async def _take(self, text, command, sure):
+    async def _take(self, text, command, sure, guest=False):
         """Run it, unless it was only something said in the room."""
         if not sure and self.judge and not await self.judge(command):
             self.bus.publish("overheard", {"words": len(command.split())}, self.name)
@@ -383,13 +426,124 @@ class VoiceAgent(Agent):
             return
         self.bus.publish("transcript", {"text": text}, self.name)
         self.follow_until = self.doubt = 0.0
-        self.bus.spawn(self.on_command(command, "voice"))
+        self.bus.spawn(self.on_command(command, "guest" if guest else "voice"))
 
     def _resume(self):
         """That was nothing: carry on from where the voice was paused."""
         if self.speaker:
             self.speaker.hold(False)
         self._set("speaking" if self.speaking.is_set() else "idle")
+
+    # -- whose voice it is -----------------------------------------------------------------
+    def _stranger(self, audio: np.ndarray) -> bool:
+        try:
+            return self.owner is not None and not self.print.same(self.owner, audio)
+        except Exception as e:  # then nobody can be told apart, so nobody's spoken yes counts
+            self._emit("error", {"message": "I can't check whose voice that was, so I'll only take a yes from the screen for now.", "detail": repr(e)})
+            return True
+
+    @action(Tier.MODIFY, "Learn the user's own voice, so that a spoken yes or permission only counts from them and not from anyone else in the room", ask=True, timeout=120)
+    async def voice_enroll(self):
+        if self.state == "off":
+            raise ActionError("the microphone is off, so I can't hear you")
+        await asyncio.to_thread(self.print.load)
+        self.learning, need = [], int(12 / 0.08)
+        self.say("Talk to me for about twenty seconds, the way you always do. Tell me about your day, or read something out.")
+        try:
+            for _ in range(80):
+                await asyncio.sleep(1)
+                if len(self.learning) >= need:
+                    break
+            frames = self.learning
+        finally:
+            self.learning = None
+        if len(frames) < need:
+            raise ActionError("I didn't hear enough. Come a bit closer, and keep talking for about twenty seconds")
+        self.owner = await asyncio.to_thread(self.print.learn, np.concatenate(frames))
+        self.bus.db.put("voiceprint", self.owner.tolist())
+        self.bus.publish("voiceprint", {"known": True}, self.name)
+        return "Got it, I know your voice now. A spoken yes or a permission only counts when it's you. It stays on this PC."
+
+    @action(Tier.DESTRUCTIVE, "Forget the user's voice (then a spoken yes counts from anyone again)")
+    def voice_forget(self):
+        self.owner = None
+        self.bus.db.put("voiceprint", None)
+        self.bus.publish("voiceprint", {"known": False}, self.name)
+        return "I've forgotten your voice. A spoken yes counts from anyone again."
+
+    # -- dictation ---------------------------------------------------------------------------
+    @action(Tier.MODIFY, "Dictation: type what the user says into the window they are working in, until they say stop dictation")
+    def dictation(self):
+        if self.state == "off":
+            raise ActionError("the microphone is off, so I can't hear you")
+        self.dictating = time.monotonic()
+        return "Go ahead, I'm typing what you say. Say stop dictation when you're done."
+
+    def _stop_typing(self):
+        self.dictating = 0.0
+        self.say("I've stopped typing.")
+
+    async def _type(self, text: str):
+        import win32gui
+        try:
+            await self.bus.request("input_type", {"window": win32gui.GetWindowText(win32gui.GetForegroundWindow()), "text": text + " "}, src=self.name,
+                                   ctx=Context(user_text=text, source="voice"))
+        except (Denied, ActionError) as e:
+            self.dictating = 0.0
+            self.say("I've stopped typing. " + explain(e))
+
+    # -- other languages -----------------------------------------------------------------------
+    @action(Tier.MODIFY, "Switch on Hindi or Telugu for good, to understand and speak it next to English, or go back to English only. Not for translating something, or answering once", timeout=3600, name="str:Hindi, Telugu or English")
+    async def language_set(self, name, ctx=None):
+        code = next((c for c, l in LANGUAGES.items() if l["name"].lower() == name.strip().lower()), None)
+        if not code:
+            raise ActionError("I can do English, Hindi and Telugu so far")
+        before = self.cfg["voice"]["language"]
+        if code == before:
+            return f"{LANGUAGES[code]['name']} is on already."
+        if ctx:
+            ctx.now = "Getting my ears ready. The first time that is a download of 1.6 GB"
+            self.bus.publish("progress", {}, self.name)
+        self.cfg.update_from({"voice": {"language": code}})
+        try:
+            if self.state != "off":
+                await asyncio.to_thread(self.ears.relearn)
+            if code != "en":
+                await asyncio.to_thread(self.mouth.prepare, code)
+        except Exception as e:
+            self.cfg.update_from({"voice": {"language": before}})
+            raise ActionError(f"I couldn't get {LANGUAGES[code]['name']} ready. {explain(e)}")
+        self.bus.publish("language", {"language": code}, self.name)
+        return LANGUAGES[code]["ready"][self.cfg["persona"]["active"]] if code != "en" else "Back to English only."
+
+    @action(Tier.READ, "Read text out loud from beginning to end: what the user has selected, or else what is on the clipboard", timeout=30)
+    async def read_aloud(self, ctx=None):
+        if self.state == "off":
+            raise ActionError("my voice is off")
+        try:
+            text = await self.bus.request("selection_read", {}, src=self.name, ctx=ctx)
+        except ActionError:
+            text = await self.bus.request("clipboard_read", {}, src=self.name, ctx=ctx)
+        self.say(text)
+        return "Here it is. Say stop when you've heard enough."
+
+    # -- notes of a meeting --------------------------------------------------------------------
+    def take_notes(self, title: str = "", path=None) -> None:
+        """Without a title: stop. Safe from any thread."""
+        if title or self.notes:
+            self.notes = {"title": title, "path": path, "lines": 0} if title else {}
+            self._emit("notes", self.noting())
+
+    def noting(self) -> dict:
+        return {k: v for k, v in self.notes.items() if k != "path"}
+
+    def _note(self, text: str) -> None:
+        notes = self.notes  # another thread may end them meanwhile
+        if notes and re.search(r"\w", text) and self.ears.confidence > 0.3:
+            with open(notes["path"], "a", encoding="utf-8") as f:  # kept line by line, so nothing is lost if the PC goes off
+                f.write(f"[{time.strftime('%H:%M')}] {text.strip()}\n")
+            notes["lines"] += 1
+            self._emit("notes", {**self.noting(), "last": text.strip()[:140]})
 
     # -- speaking ------------------------------------------------------------------------
     def say(self, text: str) -> None:
@@ -422,6 +576,7 @@ class VoiceAgent(Agent):
                     self.ask_again = False
                     self.say(self.question)
                 elif self.state == "idle":
+                    self.mouth.recover()
                     self.mouth.warm_one()
                 continue
             if epoch != self.epoch:
@@ -527,7 +682,7 @@ class VoiceAgent(Agent):
                 self._say_sentence(turn, rest)
                 self._asked.pop(turn, None), self._count.pop(turn, None)
         else:
-            text = spoken_part(event["text"], asked)
+            text = event["text"] if event.get("whole") else spoken_part(event["text"], asked, PERSONAS[self.cfg["persona"]["active"]]["sentences"])
             if late and event.get("source") != "routine":  # they have asked for something else since, so say what this is about
                 text = f"About your earlier request, {brief(asked)}. {text}"
             self._later.append(text) if late or self.state == "listening" else self.say(text)

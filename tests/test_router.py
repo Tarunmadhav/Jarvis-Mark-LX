@@ -16,7 +16,10 @@ TOOLS = [{"type": "function", "function": {"name": "window_list", "parameters": 
 
 def make_llm(tmp_path, monkeypatch, handler, keys=("NVIDIA_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY")):
     monkeypatch.setattr("jarvis.llm.get_secret", lambda name: "k" if name in keys else "")
-    return LLM(Config(tmp_path / "c.json"), DB(":memory:"), transport=httpx.MockTransport(handler))
+    cfg = Config(tmp_path / "c.json")
+    for task in ("quick", "plan"):
+        cfg["routes"][task] = ["nim", "gemini", "groq", "freellmapi", "custom", "openrouter", "sambanova", "cohere", "ollama"]
+    return LLM(cfg, DB(":memory:"), transport=httpx.MockTransport(handler))
 
 
 def sse(*deltas, usage=None):
@@ -42,7 +45,7 @@ def test_fallback_order_and_usage(tmp_path, monkeypatch):
     reply = run(llm.chat([{"role": "user", "content": "hi"}], on_token=tokens.append))
     assert hosts == ["integrate.api.nvidia.com", "api.groq.com"]
     assert (reply.provider, reply.content, "".join(tokens)) == ("groq", "Hello", "Hello")
-    assert llm.usage_totals() == [{"provider": "groq", "calls": 1, "prompt": 7, "completion": 2}]
+    assert llm.usage_totals() == [{"provider": "groq", "label": "Groq", "calls": 1, "prompt": 7, "completion": 2, "calls_today": 1, "today": 9, "month": 9}]
 
 
 def test_plan_uses_the_big_cloud_model_and_providers_without_keys_are_skipped(tmp_path, monkeypatch):
@@ -240,3 +243,88 @@ def test_a_service_picked_by_name_gets_more_time_before_another_steps_in(tmp_pat
     llm = make_llm(tmp_path, monkeypatch, handler, keys=ALL)
     llm.cfg["prefer"]["provider"] = "gemini"
     assert run(llm.chat([{"role": "user", "content": "hi"}])).content == "Mine."
+
+
+def test_a_service_of_their_own_is_added_only_when_it_answers(tmp_path, monkeypatch):
+    asked, store = [], {}
+
+    def handler(request):
+        key, path = request.headers.get("authorization", ""), request.url.path
+        asked.append(path)
+        if request.url.host != "api.mine.test":
+            return httpx.Response(200, text=sse({"content": "from the others"}))
+        if not path.startswith("/v1/"):
+            return httpx.Response(404, text="not here")
+        if key != "Bearer secret-key-123":
+            return httpx.Response(401, text="bad key secret-key-999")
+        if path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "big-one"}, {"id": "small-one"}, {"id": "whisper-1"}]})
+        body = json.loads(request.content)
+        if body["model"] != "small-one":
+            return httpx.Response(404, text="no such model")
+        for field in ("stream_options", "max_tokens"):  # it is as strict as some are
+            if field in body:
+                return httpx.Response(422, text=f"{field}: extra inputs are not permitted")
+        assert body["max_completion_tokens"]
+        return httpx.Response(200, text=sse({"content": "ready"}))
+
+    async def go():
+        llm = make_llm(tmp_path, monkeypatch, handler)
+        monkeypatch.setattr("jarvis.llm.get_secret", lambda name: store.get(name, "k" if name == "GROQ_API_KEY" else ""))
+        monkeypatch.setattr("jarvis.llm.set_secret", lambda name, value: store.update({name: value}) if value else store.pop(name, None))
+        before = llm.chain("quick")
+        for name, key, model, why in (("Mine", "secret-key-999", "small-one", "refused"), ("Mine", "secret-key-123", "gone", "doesn't know that model"), ("Mine", "secret-key-123", "", "pick one"),
+                                      ("!!", "k", "m", "a name"), ("groq", "k", "m", "already one")):
+            ok, detail, models = await llm.add(name, "https://api.mine.test", key, model)
+            assert not ok and why in detail, detail
+            assert llm.chain("quick") == before and not store and not [n for n in llm.cfg["providers"] if n.startswith("own_")]  # nothing stays behind
+        assert models == [] and (await llm.add("Mine", "https://api.mine.test", "secret-key-123", ""))[2] == ["big-one", "small-one"]
+        ok, detail, _ = await llm.add("Mine", "https://api.mine.test", "secret-key-123", "small-one")
+        assert ok and llm.cfg["providers"]["own_mine"]["url"] == "https://api.mine.test/v1" and store == {"OWN_KEY_MINE": "secret-key-123"}
+        assert ("own_mine", "small-one") in llm.chain("quick") and ("own_mine", "small-one") in llm.chain("plan") and "own_mine" not in dict(llm.chain("vision"))
+        assert "secret-key" not in (tmp_path / "c.json").read_text() and Config(tmp_path / "c.json")["providers"]["own_mine"]["model"] == "small-one"  # after a restart too
+        assert not (await llm.add("mine", "https://api.mine.test", "", "x"))[0]
+        assert await llm.use("mine") == ("own_mine", "") and llm.now()["label"] == "Mine"
+        asked.clear()
+        assert (await llm.chat([{"role": "user", "content": "hi"}])).provider == "own_mine" and len(asked) == 1  # it remembers what this service can't take
+        await llm.remove("own_mine")
+        assert not store and llm.cfg["prefer"]["provider"] == "" and llm.chain("quick") == before
+    run(go())
+
+
+def test_a_second_account_at_a_known_service_is_treated_like_the_first(tmp_path, monkeypatch):
+    bodies = []
+
+    def handler(request):
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, text=sse({"content": "ready"}))
+    llm = make_llm(tmp_path, monkeypatch, handler)
+    llm.cfg.update_from({"providers": {"own_two": {"name": "NVIDIA 2", "url": llm.cfg["providers"]["nim"]["url"], "model": "m"}, "own_x": {"name": "X", "url": "https://x.test/v1", "model": "m"}}})
+    for name in ("own_two", "own_x"):
+        run(llm.chat([{"role": "user", "content": "hi"}], exactly=(name, "m")))
+        llm.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    assert bodies[0]["chat_template_kwargs"] == {"enable_thinking": False} and "chat_template_kwargs" not in bodies[1]
+
+
+def test_a_daily_limit_hands_over_to_the_others(tmp_path, monkeypatch):
+    told = []
+
+    async def go():
+        llm = make_llm(tmp_path, monkeypatch, lambda r: httpx.Response(200, text=sse({"content": "hello"}, usage={"prompt_tokens": 60, "completion_tokens": 0})), keys=("GROQ_API_KEY", "GEMINI_API_KEY"))
+        llm.publish = lambda kind, data, src: kind == "alert" and told.append(data["title"])
+        llm.cfg["providers"]["ollama"]["enabled"] = False
+        llm.db.insert("usage", ts=time.time() - 2 * 86400, provider="gemini", model="m", task="quick", prompt_tokens=5000, completion_tokens=0)  # another day doesn't count
+        llm.cfg.update_from({"providers": {"gemini": {"limit": 100}}})
+        ask = lambda: llm.chat([{"role": "user", "content": "hi"}])
+        assert [(await ask()).provider for _ in range(4)] == ["gemini", "gemini", "groq", "groq"] and told == ["Daily limit reached"]
+        assert llm.spent("gemini") == 120 and llm.usage_totals()[0]["today"] == 120 and {r["provider"]: r["month"] for r in llm.usage_totals()}["gemini"] == 5120
+        days = llm.usage_days()
+        assert len(days) == 14 and days[-1]["tokens"] == 240 and days[-1]["calls"] == 4 and days[-3]["tokens"] == 5000 and days[-2]["tokens"] == 0
+        with pytest.raises(LLMError, match="daily limit you set"):
+            await llm.use("gemini")
+        llm.cfg.update_from({"providers": {"groq": {"limit": 1}}})
+        with pytest.raises(LLMError, match="daily limit you set"):
+            await ask()
+        llm._day = 1.0  # a new day: counted afresh from the log
+        assert llm.spent("gemini") == 120
+    run(go())

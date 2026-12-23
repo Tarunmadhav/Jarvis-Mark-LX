@@ -48,9 +48,11 @@ function Waveform({ live }) {
     const history = new Array(90).fill(0)
     let frame
     let tick = 0
+    let flat = 0
     const draw = () => {
       frame = requestAnimationFrame(draw)
-      if (tick++ % 3) return
+      flat = live.current.level > 0.01 ? 0 : flat + 1
+      if (tick++ % 3 || flat > 300) return // a flat line needs no drawing
       const listening = live.current.state === 'listening'
       history.push(live.current.level)
       history.shift()
@@ -93,7 +95,7 @@ function ModelPicker({ ai, busy, onPick, onMore }) {
   )
 }
 
-const IDEAS = ['What can you do?', "What's eating my storage?", 'Give me my brief', 'Map my computer', 'Play lo-fi on YouTube']
+const IDEAS = ['What can you do?', "What's eating my storage?", 'Give me my brief', 'Make a PowerPoint about solar energy', 'Where did my money go?', 'Play lo-fi on YouTube']
 const LEVELS = { critical: 'Critical', warning: 'Warning', info: 'Note' }
 const FACES = { idle: 'Ready when you are', listening: "I'm listening", thinking: 'Working on it', speaking: 'Here you go', off: 'Type to me' }
 const HOLD = 1500 // ms that a spoken reply's words wait for the voice, so that both arrive together
@@ -107,6 +109,7 @@ export default function App() {
   const [tasks, setTasks] = useState([]) // what is being worked on right now, side by side
   const [audit, setAudit] = useState([])
   const [usage, setUsage] = useState([])
+  const [usageDays, setUsageDays] = useState([])
   const [confirm, setConfirm] = useState(null)
   const [toasts, setToasts] = useState([])
   const [flash, setFlash] = useState(0)
@@ -119,6 +122,8 @@ export default function App() {
   const [keyResult, setKeyResult] = useState(null)
   const [showSettings, setShowSettings] = useState('') // which tab
   const [switching, setSwitching] = useState(false)
+  const [notes, setNotes] = useState({}) // the meeting being written down
+  const [picked, setPicked] = useState({}) // the text selected in another program
   const [unsure, setUnsure] = useState('') // something I heard that may not have been for me
   const [models, setModels] = useState({})
   const [input, setInput] = useState('')
@@ -137,6 +142,11 @@ export default function App() {
 
   const persona = settings?.config.persona.active ?? 'jarvis'
   live.current.persona = persona
+  useEffect(() => { // for the whole page: colours in style.css, and a ripple through the scene
+    document.documentElement.dataset.who = persona
+    live.current.pulse += 1
+  }, [persona])
+  useEffect(() => { document.documentElement.toggleAttribute('data-halted', halted) }, [halted])
   live.current.stage = Boolean(show)
   live.current.state = voice
   live.current.halted = halted
@@ -162,6 +172,7 @@ export default function App() {
     let retry
     let graphTimer
     let unsureTimer
+    let pickedTimer
     const spoken = new Set() // turns that were asked for by voice, until their words are on screen
     const held = new Map() // turn -> what to show once the voice is heard
     const release = (turn) => {
@@ -200,12 +211,20 @@ export default function App() {
         setCamera(d.camera)
         setThreats(d.threats)
         setPhone(d.settings.remote.on)
+        setNotes(d.notes ?? {})
         send('get_graph')
       },
       settings: setSettings,
       ai_model: (d) => setSettings((s) => s && { ...s, ai: { ...s.ai, now: d } }),
       models: (d) => setModels((m) => ({ ...m, [d.id]: d.models })),
       voice_started: () => [...held.keys()].forEach(release),
+      notes: setNotes,
+      selection: (d) => {
+        clearTimeout(pickedTimer)
+        setPicked(d)
+        if (!d.text) toast({ level: 'info', title: 'Nothing selected', message: 'Select some text first, then press the keys again.' })
+        pickedTimer = setTimeout(setPicked, 120000, {}) // as long as JARVIS remembers it
+      },
       unsure: (d) => {
         clearTimeout(unsureTimer)
         setUnsure(d.text)
@@ -234,7 +253,7 @@ export default function App() {
         setShow((now) => (now?.kind === 'model' ? now : { kind: 'model', data: { id: 'reactor', name: 'Arc reactor', kind: 'reactor' } }))
         setViewCommand({ ...d })
       },
-      ...Object.fromEntries(['plot', 'diagnostics', 'brief', 'scan', 'pairing'].map((kind) => [kind, (data) => setShow({ kind, data })])),
+      ...Object.fromEntries(['plot', 'diagnostics', 'brief', 'scan', 'pairing', 'money', 'plan'].map((kind) => [kind, (data) => setShow({ kind, data })])),
       user: (d) => {
         if (d.source === 'voice' && live.current.aloud) spoken.add(d.turn)
         setUnsure('')
@@ -251,10 +270,13 @@ export default function App() {
       audit: (d) => setAudit((list) => [d, ...list].slice(0, 100)),
       usage: () => send('get_usage'),
       usage_totals: setUsage,
+      usage_days: setUsageDays,
+      settings_show: (d) => setShowSettings(d.page),
       confirm: (d) => {
         setConfirm(d)
         if (sounds.current) beep('ask')
       },
+      confirm_waits: (d) => setConfirm((c) => (c?.id === d.id ? { ...c, until: Date.now() / 1000 + d.timeout, phone: c.phone || d.phone } : c)),
       confirm_done: (d) => {
         setConfirm(null)
         if (sounds.current) beep(d.approved ? 'approved' : 'denied')
@@ -291,6 +313,7 @@ export default function App() {
       clearTimeout(retry)
       clearTimeout(graphTimer)
       clearTimeout(unsureTimer)
+      clearTimeout(pickedTimer)
       held.forEach((w) => clearTimeout(w.timer))
       socket.current?.close()
     }
@@ -322,7 +345,9 @@ export default function App() {
       {flash > 0 && <div className="edge-flash" key={flash} aria-hidden="true" />}
 
       <header className="top">
-        <h1>{settings?.personas[persona] ?? 'Jarvis'}</h1>
+        <h1>{settings?.personas[persona]?.name ?? 'Jarvis'}</h1>
+        {Object.entries(settings?.personas ?? {}).filter(([id]) => id !== persona).map(([id, p]) => (
+          <button key={id} className={`swap ${id}`} title={p.about} onClick={() => send('action', { name: 'persona_set', args: { name: id } })}>Switch to {p.name}</button>))}
         {settings && <ModelPicker ai={settings.ai} busy={switching} onMore={() => setShowSettings('AI models')}
           onPick={(name) => { setSwitching(true); send('action', { name: 'model_use', args: { name } }) }} />}
         <div className="lamps">
@@ -369,14 +394,14 @@ export default function App() {
               </li>
             ))}
           </ul>
-          {usage.length > 0 && <div className="usage">
-            {usage.map((u) => <p className="row" key={u.provider}><span>{u.provider}</span><em>{u.calls} calls, {(u.prompt + u.completion).toLocaleString()} tokens</em></p>)}
+          {usage.some((u) => u.today) && <div className="usage">
+            {usage.filter((u) => u.today).map((u) => <p className="row" key={u.provider}><span>{u.label}</span><em>{u.today.toLocaleString()} tokens today</em></p>)}
           </div>}
         </Panel>
       </aside>
 
       {show && (
-        <Panel id="stage" title={show.kind === 'model' ? show.data.name : show.kind === 'plot' ? show.data.title : TITLES[show.kind]} className="stage"
+        <Panel id="stage" title={show.kind === 'model' ? show.data.name : show.data.title ?? TITLES[show.kind]} className="stage"
           action={<button onClick={() => setShow(null)}>Close</button>}>
           <Stage show={show} command={viewCommand} token={token} accent={ACCENT[persona]} send={send} />
         </Panel>
@@ -405,11 +430,27 @@ export default function App() {
             <button onClick={() => setUnsure('')}>No</button>
           </div>
         )}
+        {picked.text && (
+          <div className="unsure picked" role="status">
+            <span>From {picked.title}: <q>{picked.text}</q></span>
+            {[['Explain', 'explain this in simple words'], ['Translate', 'translate this'], ['Make it polite', 'make this polite and put it back'], ['Read aloud', 'read this aloud']].map(([label, words]) => (
+              <button key={label} onClick={() => { command(words)(); setPicked({}) }}>{label}</button>
+            ))}
+          </div>
+        )}
+        {notes.title && (
+          <div className="unsure noting" role="status">
+            <i className="dot" />
+            <span>Writing down: {notes.title}, {notes.lines} {notes.lines === 1 ? 'line' : 'lines'}{notes.last && <small>{notes.last}</small>}</span>
+            <button className="primary" onClick={command('stop taking notes')}>Stop and sum up</button>
+          </div>
+        )}
         {tasks.length > 0 && (
           <ul className="tasks" aria-label="Working on">
             {tasks.map((t) => (
               <li key={t.turn}>
                 <span className="dot" /><span className="what" title={t.text}>{t.text}</span>
+                {t.now && <span className="now">{t.now}</span>}
                 <button type="button" onClick={() => send('task_stop', { turn: t.turn })} aria-label={`Stop: ${t.text}`}>Stop</button>
               </li>
             ))}
@@ -472,11 +513,12 @@ export default function App() {
           <div className={`modal confirm ${confirm.tier}`} role="alertdialog" aria-label="Permission needed">
             <h2>{confirm.question}?</h2>
             {confirm.request && tasks.length > 1 && <p className="hint">For: {confirm.request}</p>}
+            {confirm.phone && <p className="hint">I've asked on your phone too.</p>}
             {confirm.reason && <p className="reason">{confirm.reason[0].toUpperCase() + confirm.reason.slice(1)}.</p>}
             {Object.keys(confirm.args).length > 0 &&
               <pre>{Object.entries(confirm.args).map(([k, v]) => `${k}: ${typeof v === 'string' ? v : Array.isArray(v) ? `\n${v.join('\n')}` : JSON.stringify(v)}`).join('\n')}</pre>}
             <p className="hint">Say “yes” or “no”, or press a button. No answer means no. “Cancel” drops the whole task, and you can give me other work meanwhile.</p>
-            <div className="countdown" style={{ animationDuration: `${confirm.until - Date.now() / 1000}s` }} />
+            <div key={confirm.until} className="countdown" style={{ animationDuration: `${confirm.until - Date.now() / 1000}s` }} />
             <footer>
               {confirm.optional && <button className="always" onClick={() => send('confirm_reply', { id: confirm.id, approved: true, always: true })}>Yes, and stop asking for this</button>}
               <button key={confirm.id} autoFocus={!document.activeElement?.value} onClick={() => send('confirm_reply', { id: confirm.id, approved: false })}>No</button>
@@ -487,7 +529,7 @@ export default function App() {
       )}
 
       {showSettings && settings && (
-        <Settings settings={settings} start={showSettings} note={chat.findLast((m) => m.turn.startsWith('ui'))?.text} models={models} keyResult={keyResult} send={send} onClose={() => setShowSettings('')} />
+        <Settings key={showSettings} settings={settings} start={showSettings} usage={usage} days={usageDays} note={chat.findLast((m) => m.turn.startsWith('ui'))?.text} models={models} keyResult={keyResult} send={send} onClose={() => setShowSettings('')} />
       )}
     </div>
   )

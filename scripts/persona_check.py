@@ -4,13 +4,13 @@ import asyncio
 import re
 import sys
 import tempfile
-import threading
 import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
+from jarvis.agents.memory import MiniLM  # noqa: E402
 from jarvis.app import App  # noqa: E402
 from jarvis.bus import Tier  # noqa: E402
 from jarvis.config import Config  # noqa: E402
@@ -41,7 +41,7 @@ async def talk(lines, folder, embed, local, vectors):
     cfg["permissions"]["confirm_timeout"] = 1
     cfg["persona"]["active"] = "friday" if "--friday" in sys.argv else "jarvis"
     if local:
-        cfg["routes"] = {k: ["ollama"] for k in cfg["routes"]}
+        cfg["routes"] = cfg["friday_routes"] = {k: ["ollama"] for k in cfg["routes"]}
     app = App(cfg, db_path=Path(folder) / "talk.db", embedder=embed)
     # Everything that changes something has to ask, and the answer is always no, so this never touches the real PC or accounts.
     cfg["permissions"]["ask_first"] = [s.name for s in app.bus.specs() if s.tier != Tier.READ and s.name != "memory_remember"]
@@ -61,13 +61,7 @@ async def talk(lines, folder, embed, local, vectors):
 
 
 async def main():
-    from sentence_transformers import SentenceTransformer
-    model, lock = SentenceTransformer(Config()["memory"]["embed_model"], device="cpu"), threading.Lock()
-
-    def embed(text):
-        with lock:
-            return model.encode(text, normalize_embeddings=True)
-
+    embed = MiniLM()
     local, bad, times, vectors = "--local" in sys.argv, 0, [], {}
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as root:
         jobs = []

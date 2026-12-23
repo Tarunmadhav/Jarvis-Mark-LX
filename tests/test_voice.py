@@ -52,6 +52,9 @@ class Mouth:
         self.said.append(text)
         yield np.full(24000, 900, np.int16), 24000  # one second each
 
+    def recover(self):
+        pass
+
     def wake(self, on=True):
         self.awake = on
 
@@ -231,6 +234,7 @@ class Engine:
 @pytest.fixture
 def mouth(tmp_path, monkeypatch):
     monkeypatch.setattr(tts, "BENCH", tmp_path / "bench.json")
+    monkeypatch.setattr(tts, "cramped", lambda *need: False)  # however full this PC is right now
 
     def build(**engines):
         cfg, log = Config(tmp_path / "c.json"), []
@@ -250,6 +254,52 @@ def test_voice_falls_back_when_an_engine_is_missing(mouth):
     cfg["voice"]["engine"] = "qwen"
     list(m.synthesize("Hello there."))
     assert m.name == "piper" and [e["engine"] for e in log if not e["ok"]] == ["qwen", "kokoro"]
+
+
+def test_the_light_voice_is_used_when_the_pc_is_nearly_full(mouth, monkeypatch):
+    m, _, log = mouth(kokoro=Engine(), piper=Engine())
+    monkeypatch.setattr(tts, "cramped", lambda *need: True)
+    assert m.load() == "piper" and "nearly full" in log[0]["detail"]
+
+
+def test_the_good_voice_comes_back_when_there_is_room(mouth, monkeypatch):
+    good, light = Engine(), Engine()
+    m, _, log = mouth(kokoro=good, piper=light)
+    monkeypatch.setattr(tts, "cramped", lambda *need: True)
+    m.load()
+
+    def look():
+        m.look_again = 0
+        m.recover()
+        for t in threading.enumerate():
+            if t.name == "voice-back":
+                t.join(5)
+    look()
+    assert m.name == "piper"  # still no room
+    monkeypatch.setattr(tts, "cramped", lambda *need: False)
+    m.recover()
+    assert m.name == "piper"  # it looks once a minute, not all the time
+    make, busy = m.makers["kokoro"], []
+    m.makers["kokoro"] = lambda: (busy.append(list(m.synthesize("Still talking."))), make())[1]
+    look()
+    assert m.name == "kokoro" and light.closed and busy[0] and "Still talking." in light.lines  # the light one went on while the other got ready
+    list(m.synthesize("Better."))
+    assert good.lines[-1] == "Better." and not m.aside
+
+
+def test_a_good_voice_that_fails_on_the_way_back_changes_nothing(mouth, monkeypatch):
+    m, _, log = mouth(piper=Engine())
+    monkeypatch.setattr(tts, "cramped", lambda *need: True)
+    m.load()
+    monkeypatch.setattr(tts, "cramped", lambda *need: False)
+    m.look_again = 0
+    m.recover()
+    [t.join(5) for t in threading.enumerate() if t.name == "voice-back"]
+    list(m.synthesize("Hello."))
+    assert m.name == "piper" and not log[-1]["ok"] and m.look_again < time.monotonic() + 61
+    m.look_again = 0
+    m.recover()  # nothing better is left, so it stays with this one for good
+    assert m.name == "piper" and not m.aside
 
 
 def test_auto_skips_a_voice_measured_as_too_slow_and_uses_one_that_is_quick(mouth):

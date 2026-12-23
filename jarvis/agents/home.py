@@ -156,6 +156,8 @@ class HomeAgent(Agent):
             words.append("Nothing on the calendar this week." if v.startswith("Nothing") else
                          ("One thing on the calendar this week: " if len(events) == 1 else f"{len(events)} things on the calendar this week. First up, ")
                          + events[0].replace(": ", ", ", 1) + ".")
+        if todo := self.bus.db.query("SELECT text FROM todos WHERE done IS NULL ORDER BY id"):
+            words.append(f"On your list: {todo[0]['text']}" + (f", and {len(todo) - 1} more." if len(todo) > 1 else "."))
         if v := cards["Weather"]:
             words.append(v.split(", humidity")[0] + ".")
         if v := cards["Priority mail"]:
